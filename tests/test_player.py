@@ -30,6 +30,7 @@ class PlayerSubtitleTest(unittest.TestCase):
             "[Group] Show - 01.sc.ass",
             "[Group] Show - 01.ass",
             "[Group] Show - 01.srt",
+            "[Group] Show - 01.sup",
             "[Group] Show - 01.tc.ass",
             "[Group] Show - 01.ja.srt",
         ]
@@ -38,7 +39,7 @@ class PlayerSubtitleTest(unittest.TestCase):
         # 不同集、不同目录、不支持的格式都不该被挂上
         self._write("[Group] Show - 02.ass", "")
         self._write("Subs/[Group] Show - 01.ass", "")
-        self._write("[Group] Show - 01.sup", "")
+        self._write("[Group] Show - 01.sub", "")
         self._write("other.mkv", "")
 
         found = player.find_subtitles(video)
@@ -122,6 +123,34 @@ Dialogue: 1,0:00:01.00,0:00:04.00,opcn-box,,0,0,0,,{\an5\pos(721,44)\p1\fscx34\f
         # 同一行逐字按 x 拼回整句，纵向按 y 排序（上行中文、下行日文），注音样式跳过
         self.assertEqual(track.text_at(2000), "小鹿乱\nドキド")
 
+    def test_ass_events_after_extradata_still_parsed(self) -> None:
+        # 导出的 ASS 若把 [Aegisub Extradata] 放在 Format 与 Dialogue 之间，事件仍要能读
+        path = self._write(
+            "extra.ass",
+            """[Script Info]
+Title: demo
+
+[V4+ Styles]
+Format: Name, Fontname
+Style: Default,Arial
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,说明
+
+[Aegisub Extradata]
+Data: 1,abc
+
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,第一句
+Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,第二句
+""",
+        )
+        track = player.load_track(path)
+        self.assertTrue(track.ok, track.error)
+        self.assertEqual(track.cue_count, 2)
+        self.assertEqual(track.text_at(2000), "第一句")
+        self.assertEqual(track.text_at(4500), "第二句")
+
     def test_srt_and_vtt_tracks(self) -> None:
         srt = self._write(
             "ep.srt",
@@ -163,6 +192,154 @@ Dialogue: 1,0:00:01.00,0:00:04.00,opcn-box,,0,0,0,,{\an5\pos(721,44)\p1\fscx34\f
         self.assertEqual(player.format_ms(-5), "00:00")
         self.assertEqual(player.format_ms(65_000), "01:05")
         self.assertEqual(player.format_ms(3_665_000), "1:01:05")
+
+    # ------------------------------------------------------------------ SUP / PGS
+
+    @staticmethod
+    def _sup_packet(pts_ms: int, seg_type: int, payload: bytes) -> bytes:
+        pts = int(round(pts_ms * 90))
+        return (
+            b"PG"
+            + pts.to_bytes(4, "big")
+            + pts.to_bytes(4, "big")
+            + bytes((seg_type,))
+            + len(payload).to_bytes(2, "big")
+            + payload
+        )
+
+    def _sup_pcs(
+        self,
+        pts_ms: int,
+        *,
+        state: int = 0x80,
+        palette_id: int = 0,
+        objects: list[tuple[int, int, int]] | None = None,
+        width: int = 1920,
+        height: int = 1080,
+    ) -> bytes:
+        refs = objects or []
+        payload = (
+            width.to_bytes(2, "big")
+            + height.to_bytes(2, "big")
+            + bytes((0x10,))
+            + (0).to_bytes(2, "big")
+            + bytes((state, 0, palette_id, len(refs)))
+        )
+        for oid, x, y in refs:
+            payload += (
+                oid.to_bytes(2, "big")
+                + b"\x00"
+                + b"\x00"
+                + x.to_bytes(2, "big")
+                + y.to_bytes(2, "big")
+            )
+        return self._sup_packet(pts_ms, 0x16, payload)
+
+    def _sup_wds(self, pts_ms: int, width: int = 1920, height: int = 1080) -> bytes:
+        payload = b"\x01" + b"\x00" + (0).to_bytes(2, "big") * 2 + (
+            width.to_bytes(2, "big") + height.to_bytes(2, "big")
+        )
+        return self._sup_packet(pts_ms, 0x17, payload)
+
+    def _sup_pds(self, pts_ms: int, entries: list[tuple[int, int, int, int, int]]) -> bytes:
+        payload = b"\x00\x00" + b"".join(bytes(entry) for entry in entries)
+        return self._sup_packet(pts_ms, 0x14, payload)
+
+    def _sup_ods_first(
+        self, pts_ms: int, oid: int, width: int, height: int, rle: bytes, total_rle: int
+    ) -> bytes:
+        payload = (
+            oid.to_bytes(2, "big")
+            + b"\x00\x80"
+            + (total_rle + 4).to_bytes(3, "big")
+            + width.to_bytes(2, "big")
+            + height.to_bytes(2, "big")
+            + rle
+        )
+        return self._sup_packet(pts_ms, 0x15, payload)
+
+    def _sup_ods_cont(self, pts_ms: int, oid: int, rle: bytes) -> bytes:
+        payload = oid.to_bytes(2, "big") + b"\x00\x40" + rle
+        return self._sup_packet(pts_ms, 0x15, payload)
+
+    def test_sup_pgs_parse_and_decode_white_bitmap(self) -> None:
+        entries = [
+            (0, 16, 128, 128, 0),  # 透明
+            (1, 235, 128, 128, 255),  # 白色
+        ]
+        rle = bytes((1,)) * 16  # 4×4 全部索引 1
+        data = (
+            self._sup_pcs(1000, objects=[(1, 10, 20)])
+            + self._sup_wds(1000)
+            + self._sup_pds(1000, entries)
+            + self._sup_ods_first(1000, 1, 4, 4, rle, len(rle))
+            + self._sup_packet(1000, 0x80, b"")
+            + self._sup_pcs(3000, state=0x00, objects=[], palette_id=0)
+            + self._sup_wds(3000)
+            + self._sup_packet(3000, 0x80, b"")
+        )
+        path = self.root / "Movie.extractmx.en.sup"
+        path.write_bytes(data)
+        track = player.load_track(path)
+        self.assertTrue(track.ok, track.error)
+        self.assertEqual(track.kind, "sup")
+        self.assertTrue(track.has_images)
+        self.assertEqual(track.cue_count, 1)
+        self.assertEqual(track.text_at(1000), "")
+        cue = track.image_at(1000)
+        self.assertIsNotNone(cue)
+        assert cue is not None
+        self.assertEqual((cue.start_ms, cue.end_ms), (1000, 3000))
+        self.assertEqual((cue.x, cue.y, cue.width, cue.height), (10, 20, 4, 4))
+        self.assertEqual((cue.video_width, cue.video_height), (1920, 1080))
+        self.assertIsNone(track.image_at(999))
+        self.assertIsNone(track.image_at(3000))
+        rgba = player.decode_image_cue(cue)
+        self.assertEqual(len(rgba), 4 * 4 * 4)
+        self.assertEqual(rgba[:4], bytes((255, 255, 255, 255)))
+        self.assertEqual(rgba[-4:], bytes((255, 255, 255, 255)))
+
+    def test_sup_rle_eol_after_full_row_does_not_insert_blank_row(self) -> None:
+        # 行刚写满 width 就遇到 EOL 时，不应再补一整行空像素
+        data = bytes((1,)) * 4 + b"\x00\x00" + bytes((2, 2)) + b"\x00\x00"
+        self.assertEqual(
+            player._decode_rle(data, 4, 2),
+            bytes((1, 1, 1, 1, 2, 2, 0, 0)),
+        )
+
+    def test_sup_fragmented_ods_and_broken_file(self) -> None:
+        entries = [(1, 235, 128, 128, 255)]
+        rle = bytes((1,)) * 16
+        pt = 500
+        data = (
+            self._sup_pcs(pt, objects=[(1, 0, 0)])
+            + self._sup_wds(pt)
+            + self._sup_pds(pt, entries)
+            + self._sup_ods_first(pt, 1, 4, 4, rle[:8], len(rle))
+            + self._sup_ods_cont(pt, 1, rle[8:])
+            + self._sup_packet(pt, 0x80, b"")
+            + self._sup_pcs(1500, state=0x00, objects=[], palette_id=0)
+            + self._sup_packet(1500, 0x80, b"")
+        )
+        path = self.root / "frag.sup"
+        path.write_bytes(data)
+        track = player.load_track(path)
+        self.assertTrue(track.ok, track.error)
+        cue = track.image_at(600)
+        self.assertIsNotNone(cue)
+        assert cue is not None
+        self.assertEqual((cue.start_ms, cue.end_ms), (500, 1500))
+        self.assertEqual(len(player.decode_image_cue(cue)), 64)
+
+        empty = self.root / "empty.sup"
+        empty.write_bytes(b"")
+        self.assertFalse(player.load_track(empty).ok)
+        self.assertIn("字幕解析失败", player.load_track(empty).error)
+        broken = self.root / "broken.sup"
+        broken.write_bytes(b"XX" * 10)
+        failed = player.load_track(broken)
+        self.assertFalse(failed.ok)
+        self.assertIn("字幕解析失败", failed.error)
 
 
 if __name__ == "__main__":

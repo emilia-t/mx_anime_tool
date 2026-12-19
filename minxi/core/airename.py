@@ -27,7 +27,7 @@ from pathlib import Path
 from . import execute, fs, llm
 
 # 需求输入框的字数上限，界面与校验共用这一个常量
-MAX_NEED_LEN = 80
+MAX_NEED_LEN = 120
 
 STATUS_READY = "待执行"
 STATUS_SAME = "未变"

@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import library as library_mod
+from ..core import watch as watch_mod
 from . import theme
 from .library_cards import (
     COVER_H,
@@ -380,6 +381,8 @@ class _StatsGrid(QWidget):
 class _ResourceList(QWidget):
     """自绘资源清单：按类型分组，组头带色条与计数，行内显示名称 / 说明 / 体积。"""
 
+    video_activated = Signal(str)
+
     HEADER_H = 32
     ROW_H = 46
 
@@ -388,11 +391,12 @@ class _ResourceList(QWidget):
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._entries: list[tuple] = []
+        self._playable: dict[int, str] = {}
         self._hover = -1
         self._total_h = 0
 
-    def set_work(self, work: dict) -> None:
-        self._entries = self._build_entries(work)
+    def set_work(self, work: dict, watch: watch_mod.WatchStore | None = None) -> None:
+        self._entries = self._build_entries(work, watch)
         self._hover = -1
         self._total_h = sum(
             self.HEADER_H if entry[0] == "header" else self.ROW_H for entry in self._entries
@@ -408,11 +412,17 @@ class _ResourceList(QWidget):
     def sizeHint(self) -> QSize:  # noqa: N802 - Qt 命名
         return QSize(240, self._total_h)
 
-    def _build_entries(self, work: dict) -> list[tuple]:
+    def _build_entries(
+        self, work: dict, watch: watch_mod.WatchStore | None = None
+    ) -> list[tuple]:
         entries: list[tuple] = []
+        self._playable = {}
         resources = [r for r in work.get("resources") or [] if isinstance(r, dict)]
         accessories = [a for a in work.get("accessories") or [] if isinstance(a, dict)]
         by_id = {str(r.get("id")): r for r in resources if r.get("id")}
+        raw_root = str(work.get("path") or "").strip()
+        root = Path(raw_root) if raw_root else Path(".")
+        play_root = Path(raw_root) if raw_root else None
 
         groups: dict[str, list[dict]] = {}
         for res in resources:
@@ -435,7 +445,12 @@ class _ResourceList(QWidget):
                 accent = "BLUE"
             entries.append(("header", label, len(items), accent))
             for res in items:
-                entries.append(self._resource_entry(res))
+                entry = self._resource_entry(res, root, watch)
+                if res.get("kind") == "video" and play_root is not None:
+                    rel = str(res.get("rel") or res.get("name") or "")
+                    if rel:
+                        self._playable[len(entries)] = str(play_root / rel)
+                entries.append(entry)
 
         acc_groups: dict[str, list[dict]] = {}
         for acc in accessories:
@@ -452,7 +467,11 @@ class _ResourceList(QWidget):
         return entries
 
     @staticmethod
-    def _resource_entry(res: dict) -> tuple:
+    def _resource_entry(
+        res: dict,
+        root: Path | None = None,
+        watch: watch_mod.WatchStore | None = None,
+    ) -> tuple:
         rel = str(res.get("rel") or res.get("name") or "")
         size = library_mod.human_size(float(res.get("size") or 0))
         if res.get("kind") == "cd":
@@ -464,15 +483,27 @@ class _ResourceList(QWidget):
                 tip.append(f"  {track.get('name', '')}")
             if len(tracks) > 12:
                 tip.append(f"  … 其余 {len(tracks) - 12} 首")
-            return ("row", name, f"{count} 首曲目", size, "\n".join(tip))
+            return ("row", name, f"{count} 首曲目", size, "\n".join(tip), "")
         label = str(res.get("label") or "").strip()
         type_label = str(res.get("type_label") or "")
         title = f"{label} · {rel}" if label and label != type_label else rel
         desc = _video_desc(res)
         if desc == "—":
             desc = ""
+        progress = ""
+        if res.get("kind") == "video" and rel and root is not None and watch is not None:
+            position = watch.video_position(root / rel)
+            if position > 0:
+                clock = watch_mod.format_clock(position)
+                # 尚未播放（显示为 00:00:00）时不显示进度，保持列表干净
+                if clock != watch_mod.ZERO_CLOCK:
+                    progress = clock
         tip = f"{rel}\n{desc}" if desc else rel
-        return ("row", title, desc, size, tip)
+        if progress:
+            tip = f"{tip}\n上次播放进度：{progress}"
+        if res.get("kind") == "video" and rel:
+            tip = f"{tip}\n双击用内置播放器播放该视频"
+        return ("row", title, desc, size, tip, progress)
 
     @staticmethod
     def _accessory_entry(acc: dict, by_id: dict[str, dict]) -> tuple:
@@ -493,7 +524,7 @@ class _ResourceList(QWidget):
         desc = " · ".join(parts)
         size = library_mod.human_size(float(acc.get("size") or 0))
         tip = f"{rel}\n{desc}" if desc else rel
-        return ("row", rel, desc, size, tip)
+        return ("row", rel, desc, size, tip, "")
 
     def _index_at(self, y: float) -> int:
         top = 0.0
@@ -510,14 +541,30 @@ class _ResourceList(QWidget):
             idx = -1
         if idx != self._hover:
             self._hover = idx
+            if idx in self._playable:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.unsetCursor()
             self.update()
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         if self._hover != -1:
             self._hover = -1
+            self.unsetCursor()
             self.update()
         super().leaveEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        """双击视频行：播放该视频（组头、CD / 附属等其他行不响应）。"""
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self._index_at(event.position().y())
+            path = self._playable.get(idx)
+            if path:
+                self.video_activated.emit(path)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.ToolTip:
@@ -544,9 +591,11 @@ class _ResourceList(QWidget):
         title_font = theme.ui_font(12, 500)
         desc_font = theme.ui_font(10.5, 400)
         size_font = theme.ui_font(10.5, 500)
+        progress_font = theme.ui_font(10.5, 500, mono=True)
         title_metrics = QFontMetrics(title_font)
         desc_metrics = QFontMetrics(desc_font)
         size_metrics = QFontMetrics(size_font)
+        progress_metrics = QFontMetrics(progress_font)
         muted = theme.qc("MUTED")
         text_color = theme.qc("TEXT")
         desc_color = theme.qc("FAINT")
@@ -574,7 +623,7 @@ class _ResourceList(QWidget):
                 )
                 y += self.HEADER_H
                 continue
-            _, title, desc, size_text, _tip = entry
+            _, title, desc, size_text, _tip, progress = entry
             if idx == self._hover:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(hover_fill)
@@ -582,12 +631,27 @@ class _ResourceList(QWidget):
             left = 9.0
             right = width - 6.0
             size_w = size_metrics.horizontalAdvance(size_text)
+            progress_w = progress_metrics.horizontalAdvance(progress) if progress else 0.0
+            right_col_w = max(size_w, progress_w)
             painter.setFont(size_font)
             painter.setPen(muted)
             painter.drawText(
                 QRectF(right - size_w - 2.0, y + 5.0, size_w + 2.0, 17.0), _ALIGN_RIGHT, size_text
             )
-            title_w = max(20.0, right - size_w - 10.0 - left)
+            if progress:
+                progress_color = (
+                    theme.qc("TEAL")
+                    if progress != watch_mod.ZERO_CLOCK
+                    else desc_color
+                )
+                painter.setFont(progress_font)
+                painter.setPen(progress_color)
+                painter.drawText(
+                    QRectF(right - progress_w - 2.0, y + 23.0, progress_w + 2.0, 16.0),
+                    _ALIGN_RIGHT,
+                    progress,
+                )
+            title_w = max(20.0, right - right_col_w - 10.0 - left)
             painter.setFont(title_font)
             painter.setPen(text_color)
             title_y = y + (5.0 if desc else (self.ROW_H - 18.0) / 2.0)
@@ -597,7 +661,7 @@ class _ResourceList(QWidget):
                 title_metrics.elidedText(str(title), Qt.TextElideMode.ElideMiddle, int(title_w)),
             )
             if desc:
-                desc_w = max(20.0, width - left - 8.0)
+                desc_w = max(20.0, width - left - 8.0 - (right_col_w + 10.0 if progress else 0.0))
                 painter.setFont(desc_font)
                 painter.setPen(desc_color)
                 painter.drawText(
@@ -769,12 +833,19 @@ class WorkDetailPanel(QWidget):
     edit_meta_requested = Signal(str)
     open_in_library_requested = Signal(str)
     play_requested = Signal(str)
+    play_video_requested = Signal(str, str)
     search_sub_requested = Signal(str)
     season_requested = Signal(str)
 
-    def __init__(self, host: QWidget) -> None:
+    def __init__(
+        self,
+        host: QWidget,
+        *,
+        watch: watch_mod.WatchStore | None = None,
+    ) -> None:
         super().__init__(host)
         self._host = host
+        self._watch = watch if watch is not None else watch_mod.WatchStore()
         self.setObjectName("workDetailPanel")
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self._state = "hidden"
@@ -890,6 +961,17 @@ class WorkDetailPanel(QWidget):
         self.stats = _StatsGrid(self.body)
         body_layout.addWidget(self.stats)
 
+        # 上次播放集数（未播放过显示「还未播放」）
+        self.playback_label = QLabel("上次播放：还未播放", self.body)
+        self.playback_label.setObjectName("detailPlayback")
+        self.playback_label.setFont(theme.ui_font(10.5, 400))
+        self.playback_label.setWordWrap(True)
+        self.playback_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.playback_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        body_layout.addWidget(self.playback_label)
+
         # 章节提示（来自空子目录标注）
         self.chapters_label = QLabel("", self.body)
         self.chapters_label.setObjectName("detailChapters")
@@ -919,6 +1001,18 @@ class WorkDetailPanel(QWidget):
         primary_actions.addWidget(self.play_btn, 1)
         primary_actions.addWidget(self.sub_btn, 1)
         body_layout.addLayout(primary_actions)
+
+        # 没有可播放视频时的醒目提示：引导重新构建索引，而不是只说「没有文件」
+        self.rebuild_hint = QLabel("", self.body)
+        self.rebuild_hint.setObjectName("detailRebuildHint")
+        self.rebuild_hint.setFont(theme.ui_font(10.5, 500))
+        self.rebuild_hint.setWordWrap(True)
+        self.rebuild_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self.rebuild_hint.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.rebuild_hint.setVisible(False)
+        body_layout.addWidget(self.rebuild_hint)
 
         # 次要操作
         actions = QHBoxLayout()
@@ -963,6 +1057,7 @@ class WorkDetailPanel(QWidget):
         body_layout.addWidget(self.unknown_label)
 
         self.resource_list = _ResourceList(self.body)
+        self.resource_list.video_activated.connect(self._emit_play_video)
         body_layout.addWidget(self.resource_list)
 
         self.empty_label = QLabel("这部作品下没有识别到资源文件。", self.body)
@@ -1125,6 +1220,10 @@ class WorkDetailPanel(QWidget):
         if self._work is not None:
             self.play_requested.emit(self._work_id)
 
+    def _emit_play_video(self, path: str) -> None:
+        if self._work is not None and path:
+            self.play_video_requested.emit(self._work_id, path)
+
     def _emit_search_sub(self) -> None:
         if self._work is not None:
             self.search_sub_requested.emit(self._work_id)
@@ -1184,20 +1283,45 @@ class WorkDetailPanel(QWidget):
         else:
             self.unknown_label.setVisible(False)
 
-        self.resource_list.set_work(work)
+        self._apply_playback_label(work)
+        self.resource_list.set_work(work, self._watch)
         has_items = self.resource_list.has_entries()
         self.section_title.setVisible(has_items)
         self.section_count.setVisible(has_items)
-        self.empty_label.setVisible(not has_items)
 
-        target = library_mod.play_target(work)
-        if target is not None:
-            self.play_btn.setEnabled(True)
-            self.play_btn.setToolTip(f"用内置播放器打开：{target.name}")
-        else:
-            self.play_btn.setEnabled(False)
-            self.play_btn.setToolTip("这部作品下没有可播放的视频文件")
         video_paths = library_mod.work_video_paths(work, existing_only=True)
+        missing_video = not video_paths
+        rebuild_tip = (
+            "如果文件刚被移动、改名或删除，请到「动漫管理」重新构建索引"
+            "（构建本地 / AI）后再试。"
+        )
+        self.rebuild_hint.setText(
+            "这部作品下没有可播放的视频文件，播放与搜字幕已停用。\n" + rebuild_tip
+            if missing_video
+            else ""
+        )
+        self.rebuild_hint.setToolTip(rebuild_tip if missing_video else "")
+        self.rebuild_hint.setVisible(missing_video)
+        self.empty_label.setVisible(not has_items and not missing_video)
+
+        last_entry = self._watch.work_last(self._work_id)
+        last_path = Path(str(last_entry.get("path") or "")) if last_entry else None
+        if last_entry and last_path is not None and str(last_entry.get("path")) and last_path.is_file():
+            label = str(last_entry.get("episode_label") or "").strip() or "正片"
+            self.play_btn.setEnabled(True)
+            self.play_btn.setToolTip(
+                f"继续播放上次那一集：{label}（{last_path.name}）"
+            )
+        else:
+            target = library_mod.play_target(work)
+            if target is not None:
+                self.play_btn.setEnabled(True)
+                self.play_btn.setToolTip(f"用内置播放器打开：{target.name}")
+            else:
+                self.play_btn.setEnabled(False)
+                self.play_btn.setToolTip(
+                    "这部作品下没有可播放的视频文件。\n" + rebuild_tip
+                )
         if video_paths:
             self.sub_btn.setEnabled(True)
             self.sub_btn.setToolTip(
@@ -1205,11 +1329,34 @@ class WorkDetailPanel(QWidget):
             )
         else:
             self.sub_btn.setEnabled(False)
-            self.sub_btn.setToolTip("这部作品下没有可补字幕的视频文件")
+            self.sub_btn.setToolTip(
+                "这部作品下没有可补字幕的视频文件。\n" + rebuild_tip
+            )
 
         if reset_scroll:
             self.scroll.verticalScrollBar().setValue(0)
             QTimer.singleShot(0, self._reset_scroll)
+
+    def _apply_playback_label(self, work: dict) -> None:
+        entry = self._watch.work_last(str(work.get("id") or ""))
+        if not entry:
+            self.playback_label.setText("上次播放：还未播放")
+            self.playback_label.setToolTip("还没有播放记录，点「立即播放」开始观看")
+            return
+        label = str(entry.get("episode_label") or "").strip() or "正片"
+        pos = watch_mod.format_clock(entry.get("position_ms", 0))
+        dur = watch_mod.format_clock(entry.get("duration_ms", 0))
+        self.playback_label.setText(f"上次播放：{label}")
+        self.playback_label.setToolTip(
+            f"上次播放集数：{label}\n上次播放进度：{pos} / {dur}"
+        )
+
+    def refresh_playback(self) -> None:
+        """播放进度变化后刷新「上次播放」与资源清单里的每个视频进度。"""
+        if self._work is None:
+            return
+        self._apply_playback_label(self._work)
+        self.resource_list.set_work(self._work, self._watch)
 
     def _reset_scroll(self) -> None:
         self.scroll.verticalScrollBar().setValue(0)
@@ -1288,6 +1435,13 @@ QLabel#detailUnmatched {{
 }}
 QLabel#detailChapters {{
     color: {theme.MUTED};
+    background: {theme.PANEL_2};
+    border: 1px solid {theme.LINE};
+    border-radius: 8px;
+    padding: 7px 9px;
+}}
+QLabel#detailPlayback {{
+    color: {theme.TEXT_2};
     background: {theme.PANEL_2};
     border: 1px solid {theme.LINE};
     border-radius: 8px;
@@ -1391,6 +1545,13 @@ QPushButton#detailSeasonBtn:focus {{ border-color: {theme.BTN_FOCUS_LINE}; }}
 QLabel#detailSectionTitle {{ color: {theme.SECTION}; background: transparent; }}
 QLabel#detailSectionCount {{ color: {theme.MUTED}; background: transparent; }}
 QLabel#detailUnknown {{ color: {amber}; background: transparent; }}
+QLabel#detailRebuildHint {{
+    color: {amber};
+    background: {theme.PANEL_2};
+    border: 1px solid {amber};
+    border-radius: 8px;
+    padding: 7px 9px;
+}}
 """
         )
 

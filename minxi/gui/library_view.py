@@ -34,15 +34,16 @@ from PySide6.QtWidgets import (
 from ..core import config as config_mod
 from ..core import library as library_mod
 from ..core import llm
+from ..core import watch as watch_mod
 from . import theme
 from .console import ConsoleWidget
 from .task import Task
 from .widgets import NoWheelComboBox, page_header, set_variant
 
-WORK_COLUMNS = ("作品", "类别", "元数据 / 原名", "资源", "体积", "字幕")
-WORK_WIDTHS = (None, 68, 180, 220, 78, 92)  # None = 拉伸
-DETAIL_COLUMNS = ("类型", "名称 / 相对路径", "大小", "说明")
-DETAIL_WIDTHS = (104, None, 76, 280)
+WORK_COLUMNS = ("作品", "类别", "元数据 / 原名", "资源", "体积", "字幕", "上次播放")
+WORK_WIDTHS = (None, 60, 165, 195, 72, 84, 100)  # None = 拉伸
+DETAIL_COLUMNS = ("类型", "名称 / 相对路径", "大小", "说明", "播放进度")
+DETAIL_WIDTHS = (96, None, 72, 230, 92)
 
 
 def _human(size: float) -> str:
@@ -354,12 +355,15 @@ class LibraryView(QWidget):
         console: ConsoleWidget,
         cfg: config_mod.Config,
         parent: QWidget | None = None,
+        *,
+        watch: watch_mod.WatchStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("page")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.console = console
         self.cfg = cfg
+        self._watch = watch if watch is not None else watch_mod.WatchStore()
         self._tasks: list[Task] = []
         self._busy = False
         self._filling = False
@@ -587,6 +591,26 @@ class LibraryView(QWidget):
         else:
             self._set_status("", "")
 
+    def _last_played_text(self, work_id: str) -> str:
+        """作品上次播放的集数；没有记录时为「还未播放」。"""
+        entry = self._watch.work_last(work_id)
+        if not entry:
+            return "还未播放"
+        label = str(entry.get("episode_label") or "").strip()
+        return label or "正片"
+
+    def _video_progress_text(self, work: dict, rel: str) -> str:
+        """某个视频的上次播放进度（HH:MM:SS，默认 00:00:00）。"""
+        root = str(work.get("path") or "").strip()
+        if not root or not rel:
+            return watch_mod.format_clock(0)
+        return watch_mod.format_clock(self._watch.video_position(Path(root) / rel))
+
+    def refresh_playback(self) -> None:
+        """播放进度 / 上次播放集数变化后刷新列表列与资源明细。"""
+        if not self._filling and isinstance(self._library, dict):
+            self._refresh_works_tree()
+
     def _update_root_label(self) -> None:
         tv = self._tv_root or "（未配置）"
         movie = self._movie_root or "（未配置）"
@@ -649,6 +673,7 @@ class LibraryView(QWidget):
         target_item: QTreeWidgetItem | None = None
         for work in works:
             stats = work.get("stats") or {}
+            last_text = self._last_played_text(str(work.get("id") or ""))
             item = QTreeWidgetItem(
                 [
                     str(work.get("title", "")),
@@ -661,11 +686,21 @@ class LibraryView(QWidget):
                         if stats.get("video_count")
                         else "—"
                     ),
+                    last_text,
                 ]
             )
             item.setData(0, Qt.ItemDataRole.UserRole, work.get("id"))
             meta = work.get("metadata") or {}
             tip_lines = [str(work.get("path", ""))]
+            last_entry = self._watch.work_last(str(work.get("id") or ""))
+            if last_entry:
+                tip_lines.append(
+                    f"上次播放：{last_text}（"
+                    f"{watch_mod.format_clock(last_entry.get('position_ms', 0))} / "
+                    f"{watch_mod.format_clock(last_entry.get('duration_ms', 0))}）"
+                )
+            else:
+                tip_lines.append("上次播放：还未播放")
             if isinstance(meta, dict) and meta.get("id"):
                 tip_lines.append(f"Bangumi #{meta['id']} · {meta.get('name_cn') or ''} / {meta.get('name') or ''}")
                 if meta.get("date"):
@@ -742,16 +777,20 @@ class LibraryView(QWidget):
         for resource in resources:
             kind = resource.get("kind")
             if kind == "video":
+                rel = str(resource.get("rel", ""))
+                progress = self._video_progress_text(work, rel)
                 item = QTreeWidgetItem(
                     [
                         str(resource.get("type_label", "")),
-                        str(resource.get("rel", "")),
+                        rel,
                         _human(resource.get("size", 0)),
                         f"{resource.get('label', '')} · {_video_desc(resource)}".strip(" ·"),
+                        progress,
                     ]
                 )
-                item.setData(0, Qt.ItemDataRole.UserRole, _open_target(str(resource.get("rel", ""))))
-                item.setToolTip(1, str(resource.get("rel", "")))
+                item.setData(0, Qt.ItemDataRole.UserRole, _open_target(rel))
+                item.setToolTip(1, rel)
+                item.setToolTip(4, f"上次播放进度：{progress}")
                 self.detail_tree.addTopLevelItem(item)
                 for sub in resource.get("external_subtitles") or []:
                     labels = "".join(sub.get("labels") or []) or "未标注"
@@ -760,7 +799,7 @@ class LibraryView(QWidget):
                     if flags:
                         desc += f" · {flags}"
                     child = QTreeWidgetItem(
-                        ["外挂字幕", str(sub.get("rel", "")), _human(sub.get("size", 0)), desc]
+                        ["外挂字幕", str(sub.get("rel", "")), _human(sub.get("size", 0)), desc, "—"]
                     )
                     child.setData(0, Qt.ItemDataRole.UserRole, _open_target(str(sub.get("rel", ""))))
                     item.addChild(child)
@@ -771,6 +810,7 @@ class LibraryView(QWidget):
                             str(side.get("rel", "")),
                             _human(side.get("size", 0)),
                             str(side.get("channels") or ""),
+                            "—",
                         ]
                     )
                     child.setData(0, Qt.ItemDataRole.UserRole, _open_target(str(side.get("rel", ""))))
@@ -786,6 +826,7 @@ class LibraryView(QWidget):
                         str(resource.get("name", "")),
                         _human(resource.get("size", 0)),
                         desc,
+                        "—",
                     ]
                 )
                 item.setData(0, Qt.ItemDataRole.UserRole, _open_target(rel if rel != "." else ""))
@@ -793,7 +834,7 @@ class LibraryView(QWidget):
                 self.detail_tree.addTopLevelItem(item)
                 for track in resource.get("tracks") or []:
                     child = QTreeWidgetItem(
-                        ["曲目", str(track.get("name", "")), _human(track.get("size", 0)), ""]
+                        ["曲目", str(track.get("name", "")), _human(track.get("size", 0)), "", "—"]
                     )
                     child.setData(0, Qt.ItemDataRole.UserRole, _open_target(str(track.get("rel", ""))))
                     child.setToolTip(1, str(track.get("rel", "")))
@@ -813,6 +854,7 @@ class LibraryView(QWidget):
                     str(accessory.get("rel", "")),
                     _human(accessory.get("size", 0)),
                     desc,
+                    "—",
                 ]
             )
             item.setData(0, Qt.ItemDataRole.UserRole, _open_target(str(accessory.get("rel", ""))))
@@ -927,12 +969,13 @@ class LibraryView(QWidget):
                 return
         self._echo(["library", "build", "--mode", mode, "--yes"])
         self._set_busy(True)
-        cached_scan = self._scan if self._scan_sig == (tv, movie) else None
         self._set_status("正在构建索引…" if mode == "local" else "正在构建索引（本地规则 → AI 整理）…", "")
         index_raw = self.cfg.library_index_path
 
         def work(report):
-            scan_result = cached_scan or library_mod.scan(tv, movie, log=report)
+            # 每次构建都重新扫描磁盘：之前点过「扫描」或上一次构建缓存的 _scan 可能已过期，
+            # 文件改名 / 移动 / 删除后复用旧扫描会写出指向旧路径的索引，甚至漏掉新文件。
+            scan_result = library_mod.scan(tv, movie, log=report)
             if mode == "ai":
                 report("本地规则解析完成，正在交给 AI 整理标题与未知类型…")
             else:

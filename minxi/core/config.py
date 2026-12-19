@@ -101,6 +101,15 @@ class Config:
     ui_mode: str = "dark"
     ui_scale: int = UI_SCALE_DEFAULT
     dock_width: int = 348
+    # 播放器：打开视频时自动跳转到上次播放进度（关闭后仍记录进度，只是每次都从头播）
+    # 配置键沿用 player_resume_last，避免影响已有配置文件
+    player_resume_last: bool = True
+    # 播放器：点「立即播放」时自动打开上次播放的那一集（关闭后每次都从第 1 集开始）
+    player_resume_episode: bool = True
+    # 播放器：是否保存观看历史（关闭后不再记录 / 更新观看历史，播放进度与续播仍照常记录）
+    player_save_history: bool = True
+    # 观看历史最多保留条数（默认 100，可在播放器设置里调整；范围 1~9999 由 watch 模块收敛）
+    player_history_limit: int = 100
     video_exts: list[str] = field(
         default_factory=lambda: [".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".mov"]
     )
@@ -122,6 +131,8 @@ class Config:
     subcheck_recursive: bool = True
     subcheck_embedded: bool = True
     subcheck_external: bool = True
+    # MKV 内嵌字幕提取记住的目录
+    subextract_dir: str = ""
     # 文件批量重命名AI：历史需求（新的在前，最多 30 条）与上次使用的目录
     ainame_history: list[str] = field(default_factory=list)
     ainame_last_dir: str = ""

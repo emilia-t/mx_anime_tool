@@ -70,6 +70,11 @@ NAV_ICON_BODIES: dict[str, str] = {
         '<rect x="3" y="5" width="18" height="14" rx="2"/>'
         '<path d="M7 14.5h4M13 9.5h4M13 13h4M7 10h1"/>'
     ),
+    # MKV 内嵌字幕提取：字幕方框 + 向下导出箭头
+    "subextract": (
+        '<rect x="3" y="4" width="18" height="12.5" rx="2"/>'
+        '<path d="M7 8h5M7 11h3"/><path d="M12 16.5v4M9.4 18.1L12 20.7l2.6-2.6"/>'
+    ),
     "cleanup": (
         '<path d="M4 7h16M9 7V4.5h6V7M6.5 7l.9 12.5h9.2L17.5 7M10 11v5M14 11v5"/>'
     ),
@@ -108,6 +113,7 @@ NAV_LABELS: dict[str, str] = {
     "ainame": "AI 改名",
     "split": "字幕拆分",
     "subcheck": "字幕检查",
+    "subextract": "字幕提取",
     "cleanup": "文件清理",
     "anime": "番剧下载",
     "library": "动漫管理",

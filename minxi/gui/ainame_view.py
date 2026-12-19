@@ -15,7 +15,7 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QFontMetrics, QPalette, QTextOption
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -25,11 +25,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QListView,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QStyle,
@@ -263,6 +263,75 @@ def _layout_segments(
     return left + right, x
 
 
+class _NeedEdit(QPlainTextEdit):
+    """自定义需求输入框：固定为两行文字高度，最多 MAX_NEED_LEN 字。
+
+    保留原 QLineEdit 的调用方式（text / setText / setMaxLength / returnPressed）：
+    回车触发 AI 需求分析，Shift+回车换行；超过上限的输入（含粘贴）自动截断。
+    """
+
+    returnPressed = Signal()
+
+    # 与 theme.py 里 QPlainTextEdit#needEdit 的上下内边距 / 边框保持一致
+    VERTICAL_MARGIN = 5
+    BORDER = 1
+
+    def __init__(self, max_length: int, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("needEdit")
+        self._max_length = max(1, int(max_length))
+        self._trimming = False
+        self.setFont(theme.ui_font(12))
+        self.setTabChangesFocus(True)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # 文档自带上下边距；固定高度 = 2 行文字 + 上下内边距 + 上下边框，超出两行滚动
+        self.document().setDocumentMargin(float(self.VERTICAL_MARGIN))
+        line_height = QFontMetrics(self.font()).lineSpacing()
+        # +2px 余量：避免两行恰好顶满时 Qt 误判溢出而常驻滚动条
+        self.setFixedHeight(
+            line_height * 2 + self.VERTICAL_MARGIN * 2 + self.BORDER * 2 + 2
+        )
+        self.textChanged.connect(self._trim)
+
+    def setMaxLength(self, length: int) -> None:  # noqa: N802 - 沿用 QLineEdit 命名
+        self._max_length = max(1, int(length))
+        self._trim()
+
+    def maxLength(self) -> int:  # noqa: N802 - 沿用 QLineEdit 命名
+        return self._max_length
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def setText(self, text: str) -> None:  # noqa: N802 - 沿用 QLineEdit 命名
+        self.setPlainText(text)
+
+    def _trim(self) -> None:
+        if self._trimming:
+            return
+        text = self.toPlainText()
+        if len(text) <= self._max_length:
+            return
+        pos = self.textCursor().position()
+        self._trimming = True
+        self.setPlainText(text[: self._max_length])
+        self._trimming = False
+        cursor = self.textCursor()
+        cursor.setPosition(min(pos, self._max_length))
+        self.setTextCursor(cursor)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                super().keyPressEvent(event)
+            else:
+                self.returnPressed.emit()
+            return
+        super().keyPressEvent(event)
+
+
 class AiRenameView(QWidget):
     settings_requested = Signal()
     # 后台任务里不能直接碰 Qt 控件，事件经信号排队回主线程
@@ -372,26 +441,29 @@ class AiRenameView(QWidget):
         types_row.addWidget(self.types, 1)
         types_row.addLayout(types_opts)
 
-        # --- 自定义需求 ---
-        self.need_edit = QLineEdit(self)
+        # --- 自定义需求（两行文字高度，最多 120 字）---
+        self.need_edit = _NeedEdit(airename.MAX_NEED_LEN, self)
         self.need_edit.setPlaceholderText(
-            f"简要说明改名需求，最多 {airename.MAX_NEED_LEN} 字"
+            f"简要说明改名需求，最多 {airename.MAX_NEED_LEN} 字（回车开始分析，Shift+回车换行）"
         )
-        self.need_edit.setClearButtonEnabled(True)
         self.need_edit.setMaxLength(airename.MAX_NEED_LEN)
         self.need_edit.setToolTip(
             "例子：\n"
             "· 把「异世界舅舅」加到集号前面\n"
             "· 去掉方括号里的字幕组名\n"
-            "· 简体字幕标记改成 .chs"
+            "· 简体字幕标记改成 .chs\n"
+            f"最多 {airename.MAX_NEED_LEN} 字；回车开始分析，Shift+回车换行"
         )
-        self.need_edit.textChanged.connect(self._update_counter)
+        # QPlainTextEdit.textChanged 不带文本参数，统一从控件读取当前值
+        self.need_edit.textChanged.connect(
+            lambda: self._update_counter(self.need_edit.text())
+        )
         self.need_edit.returnPressed.connect(self.analyze_now)
 
         self.counter = QLabel(f"0/{airename.MAX_NEED_LEN}", self)
         self.counter.setStyleSheet(f"color: {theme.MUTED_INK};")
         self.counter.setToolTip(f"需求最多 {airename.MAX_NEED_LEN} 字")
-        self.counter.setMinimumWidth(38)
+        self.counter.setMinimumWidth(44)
 
         self.analyze_btn = QPushButton("AI 需求分析", self)
         self.analyze_btn.setToolTip("把这批文件名和需求交给在线模型，先出改名建议，不动硬盘")

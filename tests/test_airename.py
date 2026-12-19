@@ -418,8 +418,11 @@ class TestAnalyze(AirenameCase):
     def test_need_is_required_and_limited(self) -> None:
         paths = [self.touch("x.ass")]
         self.assertEqual(airename.analyze(paths, "  ", self.cfg).error, "需求不能为空")
+        self.assertEqual(airename.MAX_NEED_LEN, 120)
         long_need = "改" * (airename.MAX_NEED_LEN + 1)
-        self.assertIn(str(airename.MAX_NEED_LEN), airename.analyze(paths, long_need, self.cfg).error)
+        self.assertEqual(
+            airename.analyze(paths, long_need, self.cfg).error, "需求最多 120 字"
+        )
 
     def test_failed_batch_still_reviews_earlier_results(self) -> None:
         """第二批调用失败时，第一批拿到名字也要过复核，不能带着未校验的名字执行。"""

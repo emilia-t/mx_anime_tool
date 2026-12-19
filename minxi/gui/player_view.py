@@ -36,6 +36,7 @@ from PySide6.QtGui import (
     QColor,
     QFontMetrics,
     QIcon,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -122,6 +123,9 @@ class SubtitleOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self._text = ""
+        self._image: QImage | None = None
+        self._image_box = (0, 0, 0, 0)
+        self._image_video = (0, 0)
         self._video_rect = QRectF()
         self._placeholder = True
         self._placeholder_title = "在「动漫仓库」点击「立即播放」开始观看"
@@ -130,9 +134,38 @@ class SubtitleOverlay(QWidget):
 
     def set_text(self, text: str) -> None:
         text = text or ""
-        if text != self._text:
+        if text != self._text or (not text and self._image is not None):
             self._text = text
+            if not text:
+                self._image = None
             self.update()
+
+    def set_image(
+        self,
+        image: QImage | None,
+        *,
+        x: int = 0,
+        y: int = 0,
+        width: int = 0,
+        height: int = 0,
+        video_width: int = 0,
+        video_height: int = 0,
+    ) -> None:
+        """显示 / 清除 PGS 图形字幕画面（坐标为视频原始分辨率下的像素）。"""
+        if image is None:
+            if self._image is not None:
+                self._image = None
+                self.update()
+            return
+        box = (int(x), int(y), int(width), int(height))
+        video = (int(video_width), int(video_height))
+        if image is self._image and box == self._image_box and video == self._image_video:
+            return
+        self._image = image
+        self._image_box = box
+        self._image_video = video
+        self._text = ""
+        self.update()
 
     def set_video_rect(self, rect: QRectF) -> None:
         if rect != self._video_rect:
@@ -187,13 +220,41 @@ class SubtitleOverlay(QWidget):
             self._paint_placeholder(painter, viewport)
             painter.end()
             return
-        if not self._text:
+        if not self._text and self._image is None:
             painter.end()
             return
 
         rect = self._video_rect
         if rect.width() <= 20 or rect.height() <= 20:
             rect = viewport
+        if self._image is not None:
+            video_w, video_h = self._image_video
+            if video_w <= 0 or video_h <= 0:
+                video_w, video_h = self._image.width(), self._image.height()
+            if video_w > 0 and video_h > 0:
+                sx = rect.width() / float(video_w)
+                sy = rect.height() / float(video_h)
+                ix, iy, iw, ih = self._image_box
+                target = QRectF(
+                    rect.left() + ix * sx,
+                    rect.top() + iy * sy,
+                    iw * sx,
+                    ih * sy,
+                )
+                # 控制层出现时把贴近底部的图形字幕上移，避免被遮挡
+                free_bottom = (
+                    rect.bottom()
+                    - max(10.0, rect.height() * 0.045)
+                    - min(self._bottom_reserve, rect.height() * 0.25)
+                )
+                if target.bottom() > free_bottom:
+                    target.translate(0.0, free_bottom - target.bottom())
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                painter.drawImage(target, self._image)
+        if not self._text:
+            painter.end()
+            return
+
         bottom = (
             rect.bottom()
             - max(10.0, rect.height() * 0.045)
@@ -1116,6 +1177,9 @@ class PlayerView(QWidget):
     fullscreen_requested = Signal(bool)
     playback_state_changed = Signal(str)
     tab_title_changed = Signal(str, str)
+    # 播放页 → 主窗口：视频切换（记录上次播放集数 / 观看历史）与进度更新
+    video_changed = Signal(str, str)
+    progress_changed = Signal(str, int, int)
 
     def __init__(
         self,
@@ -1132,9 +1196,14 @@ class PlayerView(QWidget):
         self.cfg = cfg
         self._available = QMediaPlayer is not None
         self._video_path: Path | None = None
-        self._sub_paths: list[Path] = []
-        self._sub_choice = 0  # 0 = 关闭字幕，1..N = _sub_paths 下标 + 1
+        self._sub_paths: list[Path] = []  # 同目录外挂字幕文件（按优先级排好）
+        self._embedded_tracks: list[player_mod.SubtitleTrack] = []  # 容器内嵌文本字幕
+        self._embedded_errors: list[player_mod.SubtitleTrack] = []  # 无法显示的图形字幕等
+        # 0 = 关闭字幕；1..len(_sub_paths) = 外挂字幕；之后接内嵌字幕
+        self._sub_choice = 0
         self._track: player_mod.SubtitleTrack | None = None
+        self._cached_image_cue: player_mod.ImageCue | None = None
+        self._cached_image: QImage | None = None
         self._duration_ms = 0
         self._video_size: tuple[int, int] = (0, 0)
         self._last_dir = ""
@@ -1144,8 +1213,12 @@ class PlayerView(QWidget):
         self._play_state = "idle"
         self._fullscreen_ui = False
         self._work_title = ""
+        self._work_id = ""
         self._episodes: list[dict] = []
         self._episode_index = -1
+        self._pending_resume_ms = 0
+        self._resume_applied = True
+        self._closed = False
         self._syncing_episode_ui = False
         self._tab_title = "视频播放"
         self._speed = 1.0
@@ -1166,6 +1239,11 @@ class PlayerView(QWidget):
         self._hud_timer.setSingleShot(True)
         self._hud_timer.setInterval(HUD_HIDE_MS)
         self._hud_timer.timeout.connect(self._maybe_hide_hud)
+        # 续播跳转要等播放后端真正开始出帧后再 setPosition，否则会被忽略
+        self._resume_timer = QTimer(self)
+        self._resume_timer.setSingleShot(True)
+        self._resume_timer.setInterval(80)
+        self._resume_timer.timeout.connect(self._apply_pending_resume)
         if self._available:
             self.player = QMediaPlayer(self)
             self.audio = QAudioOutput(self)
@@ -1335,7 +1413,7 @@ class PlayerView(QWidget):
         self.subtitle_btn.setFixedSize(54, 30)
         self.subtitle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.subtitle_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.subtitle_btn.setToolTip("同名字幕列表：默认优先简体中文 / ASS")
+        self.subtitle_btn.setToolTip("外挂 / 内嵌字幕列表：默认优先同名字幕与简体中文 / ASS")
         self.subtitle_btn.clicked.connect(self._toggle_subtitle_menu)
 
         self.speed_btn = QPushButton("1.0x", self.bottom_hud)
@@ -1734,17 +1812,36 @@ QLabel#playerMenuHint {{
         widget.style().unpolish(widget)
         widget.style().polish(widget)
 
+    def _subtitle_total(self) -> int:
+        return len(self._sub_paths) + len(self._embedded_tracks)
+
+    def _subtitle_label_at(self, choice: int) -> str:
+        if choice <= 0:
+            return ""
+        external = len(self._sub_paths)
+        if choice <= external:
+            return self._sub_paths[choice - 1].name
+        index = choice - external - 1
+        if 0 <= index < len(self._embedded_tracks):
+            return self._embedded_tracks[index].display_name
+        return ""
+
     def _sync_subtitle_btn(self) -> None:
         active = self._track is not None
         self.subtitle_btn.setProperty("active", active)
         self._repolish(self.subtitle_btn)
-        if active and 0 < self._sub_choice <= len(self._sub_paths):
-            name = self._sub_paths[self._sub_choice - 1].name
+        total = self._subtitle_total()
+        if active and 0 < self._sub_choice <= total:
+            name = self._subtitle_label_at(self._sub_choice)
             self.subtitle_btn.setToolTip(f"当前字幕：{name}（点击切换 / 关闭）")
-        elif self._sub_paths:
+        elif total:
             self.subtitle_btn.setToolTip("字幕已关闭（点击重新选择）")
+        elif self._embedded_errors:
+            self.subtitle_btn.setToolTip(
+                f"内嵌字幕暂不支持显示：{self._embedded_errors[0].error}"
+            )
         else:
-            self.subtitle_btn.setToolTip("未找到同名字幕（.ass / .ssa / .srt / .vtt）")
+            self.subtitle_btn.setToolTip("未找到同名字幕（.ass / .ssa / .srt / .vtt / .sup）")
 
     def _sync_fullscreen_button(self) -> None:
         self.fullscreen_btn.setToolTip(
@@ -2011,13 +2108,19 @@ QLabel#playerMenuHint {{
         self._close_popups()
         self._popup_kind = "subtitle"
         self._prepare_popup("subtitle")
-        labels = ["关闭字幕"] + [sub.name for sub in self._sub_paths]
-        current = self._sub_choice if self._sub_paths else 0
-        hint = (
-            "未找到同名字幕（.ass / .ssa / .srt / .vtt）"
-            if not self._sub_paths
-            else ""
+        labels = (
+            ["关闭字幕"]
+            + [sub.name for sub in self._sub_paths]
+            + [track.display_name for track in self._embedded_tracks]
         )
+        total = self._subtitle_total()
+        current = self._sub_choice if total else 0
+        if total:
+            hint = ""
+        elif self._embedded_errors:
+            hint = f"内嵌字幕暂不支持显示：{self._embedded_errors[0].error}"
+        else:
+            hint = "未找到同名字幕（.ass / .ssa / .srt / .vtt / .sup）"
         self.sub_menu.set_items(labels, current, hint=hint)
         self.sub_menu.show()
         self._layout_hud()
@@ -2096,6 +2199,8 @@ QLabel#playerMenuHint {{
         title: str,
         episodes: list[dict],
         start_path: str | Path | None = None,
+        *,
+        work_id: str = "",
     ) -> bool:
         """按作品集数列表打开播放页：支持选集、上一集 / 下一集与跳转。"""
         normalized: list[dict] = []
@@ -2119,17 +2224,25 @@ QLabel#playerMenuHint {{
                     continue
             except OSError:
                 continue
+            resume_ms = 0
+            if isinstance(item, dict):
+                try:
+                    resume_ms = max(0, int(item.get("resume_ms") or 0))
+                except (TypeError, ValueError):
+                    resume_ms = 0
             normalized.append(
                 {
                     "path": path,
                     "label": label or path.stem,
                     "name": name or path.name,
+                    "resume_ms": resume_ms,
                 }
             )
         if not normalized:
             self.console.write("播放列表里没有可播放的视频。", "warn")
             return False
         self._work_title = str(title or "").strip()
+        self._work_id = str(work_id or "").strip()
         self._episodes = normalized
         start_index = 0
         if start_path:
@@ -2272,8 +2385,9 @@ QLabel#playerMenuHint {{
             self._sync_episode_ui()
         else:
             self._work_title = ""
+            self._work_id = ""
             self._episodes = [
-                {"path": path, "label": "当前视频", "name": path.name}
+                {"path": path, "label": "当前视频", "name": path.name, "resume_ms": 0}
             ]
             self._episode_index = 0
             self._rebuild_episode_ui()
@@ -2282,8 +2396,16 @@ QLabel#playerMenuHint {{
     def _load_video(self, path: Path) -> bool:
         if not self._available or self.player is None:
             return False
+        # 切走前把上一段的最后位置发给上层（先保存旧视频进度，再进入 loading）
+        old_snapshot = self.current_progress()
+        if old_snapshot is not None:
+            self.progress_changed.emit(*old_snapshot)
+        # 先切 loading：随后 player.stop() 触发的 StoppedState 不会当成用户停止
+        # （否则快照会把刚发出的旧进度用 0 覆盖）
+        self._set_play_state("loading")
         self._tick.stop()
         self._hud_timer.stop()
+        self._resume_timer.stop()
         self.player.stop()
         self.player.setSource(QUrl())
         self._video_path = path
@@ -2293,10 +2415,24 @@ QLabel#playerMenuHint {{
         self._sub_choice = 0
         self.seek_slider.setRange(0, 0)
         self._sync_position_ui(0)
-        self._set_play_state("loading")
         self._set_hud_visible(True, force=True)
         self.info_label.setText(f"{path.name} · 正在加载…")
         self.video.prepare_video()
+
+        pending = 0
+        if 0 <= self._episode_index < len(self._episodes):
+            item = self._episodes[self._episode_index]
+            if os.path.normcase(str(item.get("path") or "")) == os.path.normcase(str(path)):
+                try:
+                    pending = max(0, int(item.get("resume_ms") or 0))
+                except (TypeError, ValueError):
+                    pending = 0
+        # 设置里关闭「自动跳转到上次播放进度」时从头开始（播放进度仍记录）
+        if not bool(getattr(self.cfg, "player_resume_last", True)):
+            pending = 0
+        self._pending_resume_ms = pending
+        self._resume_applied = pending <= 0
+
         self._update_title_label()
 
         self._load_same_name_subtitles(path)
@@ -2305,8 +2441,65 @@ QLabel#playerMenuHint {{
         self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.player.setPlaybackRate(self._speed)
         self.console.write(f"打开视频：{path}", "info")
+        self.video_changed.emit(
+            str(path), self._current_episode_label() or path.stem
+        )
         self.player.play()
         return True
+
+    def current_progress(self) -> tuple[str, int, int] | None:
+        """当前视频可保存的进度 (路径, 位置ms, 时长ms)；加载中 / 无视频 / 出错返回 None。"""
+        if self._closed or self._video_path is None or self.player is None:
+            return None
+        if self._play_state in ("loading", "idle", "error"):
+            return None
+        if not self._resume_applied and self._pending_resume_ms > 0:
+            position = self._pending_resume_ms
+        elif self._play_state == "ended":
+            position = 0
+        else:
+            position = self.player.position()
+        return (
+            str(self._video_path),
+            max(0, int(position)),
+            max(0, int(self._duration_ms or 0)),
+        )
+
+    def _emit_current_progress(self) -> None:
+        snapshot = self.current_progress()
+        if snapshot is not None:
+            self.progress_changed.emit(*snapshot)
+
+    def _apply_pending_resume(self) -> None:
+        """播放真正开始后，跳到上次保存的播放位置（临近结尾则从头播）。"""
+        if self._resume_applied or self.player is None or self._video_path is None:
+            return
+        if self._pending_resume_ms <= 0:
+            self._resume_applied = True
+            return
+        if self._play_state != "playing" or self._duration_ms <= 0:
+            return
+        target = int(self._pending_resume_ms)
+        self._resume_applied = True
+        self._pending_resume_ms = 0
+        if target >= max(0, self._duration_ms - 1500):
+            return
+        self.player.setPosition(target)
+        self._sync_position_ui(target)
+        self._update_subtitle(target)
+        self._remember_current_resume(target)
+        self.console.write(
+            f"从 {player_mod.format_ms(target)} 继续播放", "info"
+        )
+
+    def _remember_current_resume(self, position_ms: int) -> None:
+        if not 0 <= self._episode_index < len(self._episodes):
+            return
+        item = self._episodes[self._episode_index]
+        if self._video_path is not None and os.path.normcase(
+            str(item.get("path") or "")
+        ) == os.path.normcase(str(self._video_path)):
+            item["resume_ms"] = max(0, int(position_ms))
 
     # ------------------------------------------------------------------ 标题 / 信息
 
@@ -2366,20 +2559,36 @@ QLabel#playerMenuHint {{
     # ------------------------------------------------------------------ 字幕
 
     def _load_same_name_subtitles(self, video_path: Path) -> None:
+        """加载可选字幕：同目录外挂字幕优先，其次容器内嵌文本字幕。"""
         subs = player_mod.find_subtitles(video_path)
+        embedded = player_mod.read_embedded_subtitles(video_path)
+        usable_embedded = [track for track in embedded if track.ok]
+        embedded_errors = [track for track in embedded if not track.ok]
         self._sub_paths = subs
+        self._embedded_tracks = usable_embedded
+        self._embedded_errors = embedded_errors
         self._sub_choice = 0
         if subs:
             self._sub_choice = 1
             self._apply_subtitle(subs[0], auto=True)
+        elif usable_embedded:
+            self._sub_choice = 1
+            self._apply_embedded(usable_embedded[0], auto=True)
         else:
             self._track = None
             self.video.overlay.set_text("")
-            self._set_sub_status("未找到同名字幕（.ass / .ssa / .srt / .vtt）", "muted")
+            if embedded_errors:
+                self._set_sub_status(
+                    f"内嵌字幕暂不支持显示：{embedded_errors[0].error}", "warn"
+                )
+            else:
+                self._set_sub_status(
+                    "未找到同名字幕（.ass / .ssa / .srt / .vtt / .sup）", "muted"
+                )
             self._sync_subtitle_btn()
 
     def select_subtitle(self, index: int) -> None:
-        """选择字幕：0 = 关闭字幕，1..N = 第 N 个字幕文件。"""
+        """选择字幕：0 = 关闭；1..N 依次为外挂字幕文件、内嵌文本字幕轨。"""
         try:
             choice = int(index)
         except (TypeError, ValueError):
@@ -2391,36 +2600,107 @@ QLabel#playerMenuHint {{
             self._set_sub_status("字幕已关闭", "muted")
             self._sync_subtitle_btn()
             return
-        if choice > len(self._sub_paths):
+        total = self._subtitle_total()
+        if choice > total:
             return
         self._sub_choice = choice
-        self._apply_subtitle(self._sub_paths[choice - 1])
+        external = len(self._sub_paths)
+        if choice <= external:
+            self._apply_subtitle(self._sub_paths[choice - 1])
+        else:
+            embedded = self._embedded_tracks[choice - external - 1]
+            self._apply_embedded(embedded)
+
+    def _subtitle_extra_text(self) -> str:
+        external = len(self._sub_paths)
+        embedded = len(self._embedded_tracks)
+        if external > 1 and not embedded:
+            return f" · 同名字幕 {external} 个可选"
+        if embedded > 1 and not external:
+            return f" · 内嵌 {embedded} 轨可选"
+        if external + embedded > 1:
+            return f" · 可选字幕 {external + embedded} 个"
+        return ""
 
     def _apply_subtitle(self, path: Path, *, auto: bool = False) -> None:
         track = player_mod.load_track(path)
+        self._apply_track(track, path.name, auto=auto)
+
+    def _apply_embedded(self, track: player_mod.SubtitleTrack, *, auto: bool = False) -> None:
+        self._apply_track(track, track.display_name, auto=auto)
+
+    def _apply_track(
+        self,
+        track: player_mod.SubtitleTrack,
+        label: str,
+        *,
+        auto: bool = False,
+    ) -> None:
+        label = str(label or "").strip() or track.path.name
         self._track = track if track.ok else None
+        self._cached_image_cue = None
+        self._cached_image = None
         if not track.ok:
-            self._set_sub_status(f"字幕解析失败：{path.name}", "warn")
-            self.console.write(f"字幕解析失败：{path}：{track.error}", "warn")
+            self._set_sub_status(f"字幕解析失败：{label}", "warn")
+            self.console.write(f"字幕解析失败：{label}：{track.error}", "warn")
             self.video.overlay.set_text("")
             self._sync_subtitle_btn()
             return
-        count = len(self._sub_paths)
-        extra = f" · 同名字幕 {count} 个可选" if count > 1 else ""
+        extra = self._subtitle_extra_text()
         prefix = "已自动挂载" if auto else "已切换"
+        kind = track.kind.upper() or "字幕"
         self._set_sub_status(
-            f"{prefix}：{path.name}（{track.kind.upper()} · {track.cue_count} 条）{extra}",
+            f"{prefix}：{label}（{kind} · {track.cue_count} 条）{extra}",
             "ok",
         )
         self.console.write(
-            f"{prefix}字幕：{path.name}（{track.kind.upper()} · {track.cue_count} 条）",
+            f"{prefix}字幕：{label}（{kind} · {track.cue_count} 条）",
             "ok",
         )
         self._sync_subtitle_btn()
         self._update_subtitle(self.player.position() if self.player else 0)
 
     def _update_subtitle(self, position_ms: int) -> None:
-        text = self._track.text_at(position_ms) if self._track is not None else ""
+        track = self._track
+        if track is None:
+            self.video.overlay.set_text("")
+            return
+        if track.has_images:
+            cue = track.image_at(position_ms)
+            if cue is None:
+                self.video.overlay.set_image(None)
+                self.video.overlay.set_text("")
+                return
+            if cue is not self._cached_image_cue:
+                try:
+                    rgba = player_mod.decode_image_cue(cue)
+                    image = QImage(
+                        rgba,
+                        int(cue.width),
+                        int(cue.height),
+                        int(cue.width) * 4,
+                        QImage.Format.Format_RGBA8888,
+                    ).copy()
+                except Exception:  # noqa: BLE001 - 单帧图形字幕坏了只跳过该帧
+                    image = None
+                self._cached_image_cue = cue
+                self._cached_image = image
+            if self._cached_image is not None:
+                self.video.overlay.set_image(
+                    self._cached_image,
+                    x=cue.x,
+                    y=cue.y,
+                    width=cue.width,
+                    height=cue.height,
+                    video_width=cue.video_width,
+                    video_height=cue.video_height,
+                )
+            else:
+                self.video.overlay.set_image(None)
+                self.video.overlay.set_text("")
+            return
+        self.video.overlay.set_image(None)
+        text = track.text_at(position_ms)
         self.video.overlay.set_text(text)
 
     # ------------------------------------------------------------------ 播放控制
@@ -2441,6 +2721,15 @@ QLabel#playerMenuHint {{
         if not self._available or self.player is None:
             return
         self._tick.stop()
+        self._resume_timer.stop()
+        self._pending_resume_ms = 0
+        self._resume_applied = True
+        self._remember_current_resume(0)
+        # 先把进度清零发给上层并落盘，再切状态（避免状态信号先触发保存旧位置）
+        if self._video_path is not None:
+            self.progress_changed.emit(
+                str(self._video_path), 0, max(0, int(self._duration_ms))
+            )
         self.player.stop()
         self._set_play_state("stopped")
         self._sync_position_ui(0)
@@ -2452,9 +2741,17 @@ QLabel#playerMenuHint {{
         target = max(0, int(position_ms))
         if self._duration_ms:
             target = min(target, self._duration_ms)
+        self._resume_timer.stop()
+        self._pending_resume_ms = 0
+        self._resume_applied = True
         self.player.setPosition(target)
         self._sync_position_ui(target)
         self._update_subtitle(target)
+        self._remember_current_resume(target)
+        if self._video_path is not None:
+            self.progress_changed.emit(
+                str(self._video_path), target, max(0, int(self._duration_ms))
+            )
 
     def _nudge(self, delta_ms: int) -> None:
         if self.player is None or self._video_path is None:
@@ -2552,9 +2849,24 @@ QLabel#playerMenuHint {{
             self._on_position_changed(self.player.position())
 
     def _on_position_changed(self, position_ms: int) -> None:
+        if self._closed:
+            return
         if not self.seek_slider.isSliderDown():
             self._sync_position_ui(position_ms)
         self._update_subtitle(position_ms)
+        if self._video_path is None:
+            return
+        if not self._resume_applied and self._pending_resume_ms > 0:
+            if self._play_state == "playing" and not self._resume_timer.isActive():
+                self._resume_timer.start()
+            return
+        if self._play_state in ("loading", "idle", "ended"):
+            return
+        pos = max(0, int(position_ms))
+        self._remember_current_resume(pos)
+        self.progress_changed.emit(
+            str(self._video_path), pos, max(0, int(self._duration_ms))
+        )
 
     def _sync_position_ui(self, position_ms: int) -> None:
         pos = max(0, int(position_ms))
@@ -2578,17 +2890,33 @@ QLabel#playerMenuHint {{
         self._update_time_label(value)
 
     def _on_duration_changed(self, duration_ms: int) -> None:
+        if self._closed:
+            return
         self._duration_ms = max(0, int(duration_ms))
         self.seek_slider.setRange(0, self._duration_ms)
         self._sync_position_ui(self.player.position() if self.player else 0)
+        if (
+            not self._resume_applied
+            and self._pending_resume_ms > 0
+            and self._play_state == "playing"
+            and not self._resume_timer.isActive()
+        ):
+            self._resume_timer.start()
         self._update_info()
 
     def _on_state_changed(self, state) -> None:
+        if self._closed:
+            self._tick.stop()
+            self._resume_timer.stop()
+            return
         if state == QMediaPlayer.PlaybackState.PlayingState:
             self._tick.start()
             self._set_play_state("playing")
+            if not self._resume_applied and self._pending_resume_ms > 0:
+                self._resume_timer.start()
         elif state == QMediaPlayer.PlaybackState.PausedState:
             self._tick.stop()
+            self._emit_current_progress()
             self._set_play_state("paused")
         else:
             self._tick.stop()
@@ -2596,8 +2924,19 @@ QLabel#playerMenuHint {{
                 self._set_play_state("stopped")
 
     def _on_media_status_changed(self, status) -> None:
+        if self._closed:
+            return
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             self._tick.stop()
+            self._resume_timer.stop()
+            self._pending_resume_ms = 0
+            self._resume_applied = True
+            self._remember_current_resume(0)
+            # 播完记 0，且先于 ended 状态信号发出，保存的进度不会留在结尾
+            if self._video_path is not None:
+                self.progress_changed.emit(
+                    str(self._video_path), 0, max(0, int(self._duration_ms))
+                )
             self._set_play_state("ended")
             self.video.overlay.set_text("")
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
@@ -2614,6 +2953,13 @@ QLabel#playerMenuHint {{
             QMediaPlayer.MediaStatus.BufferingMedia,
             QMediaPlayer.MediaStatus.BufferedMedia,
         ):
+            if (
+                not self._resume_applied
+                and self._pending_resume_ms > 0
+                and self._play_state == "playing"
+                and not self._resume_timer.isActive()
+            ):
+                self._resume_timer.start()
             self._update_info()
 
     def _on_error(self, error, error_string: str = "") -> None:
@@ -2645,6 +2991,11 @@ QLabel#playerMenuHint {{
     def shutdown(self) -> None:
         self._tick.stop()
         self._hud_timer.stop()
+        self._resume_timer.stop()
+        self._emit_current_progress()
+        # 关闭后播放器 stop() 仍可能排队发 positionChanged(0) / stateChanged：
+        # 必须先标记已关闭，否则会把刚保存的进度覆盖成 0
+        self._closed = True
         if self.player is not None:
             try:
                 self.player.stop()

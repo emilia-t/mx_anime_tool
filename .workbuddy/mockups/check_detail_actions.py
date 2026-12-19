@@ -206,6 +206,11 @@ def main() -> None:
     assert not panel.play_btn.isEnabled() and not panel.sub_btn.isEnabled()
     assert "没有可播放" in panel.play_btn.toolTip()
     assert "没有可补字幕" in panel.sub_btn.toolTip()
+    assert "重新构建" in panel.play_btn.toolTip()
+    assert "重新构建" in panel.sub_btn.toolTip()
+    assert panel.rebuild_hint.isVisible()
+    assert "重新构建" in panel.rebuild_hint.text()
+    print("rebuild hint:", panel.rebuild_hint.text())
 
     # 5) 剧场版作品：同样的两个按钮可用，搜字幕走剧场版配对并刷新
     click_card("movie:剧场版测试")

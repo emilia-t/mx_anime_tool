@@ -649,6 +649,10 @@ QLabel[role="title"] {{ font-size: 25px; font-weight: 600; color: {TITLE}; }}
 QLabel[role="dialogTitle"] {{ font-size: 20px; font-weight: 600; color: {TITLE}; }}
 QLabel[role="lede"] {{ font-size: 12px; color: {LEDE}; }}
 QLabel[role="hint"] {{ font-size: 12px; color: {HINT}; }}
+QLabel[role="notice"] {{
+    color: {NOTICE_TEXT}; background: {NOTICE_BG}; border: 1px solid {NOTICE_BORDER};
+    border-radius: 5px; padding: 4px 8px; font-size: 11.5px;
+}}
 QLabel[role="section"] {{ font-size: 12.5px; font-weight: 600; color: {SECTION}; }}
 QLabel[role="muted"] {{ color: {MUTED_INK}; }}
 QLabel[role="mono"] {{ font-family: "Cascadia Mono", Consolas, "Courier New"; font-size: 12px; color: {ROW_TGT}; }}
@@ -748,9 +752,33 @@ QSlider::handle:horizontal:disabled {{
 QSlider::sub-page:horizontal:disabled {{ background: {LINE_2}; }}
 QSlider::add-page:horizontal:disabled {{ background: {LINE}; }}
 
+QProgressBar {{
+    background: {INPUT};
+    border: 1px solid {LINE};
+    border-radius: 4px;
+    color: {MUTED_INK};
+    font-size: 11px;
+    text-align: center;
+    padding: 0 6px;
+}}
+QProgressBar::chunk {{
+    background: {TEAL};
+    border-radius: 3px;
+}}
+
 QPlainTextEdit, QTextEdit {{
     background: {INPUT}; color: {INPUT_TEXT}; border: 1px solid {INPUT_LINE};
     border-radius: 6px; selection-background-color: {SELECTION_BG};
+}}
+QPlainTextEdit#needEdit {{
+    background: {INPUT}; color: {INPUT_TEXT}; border: 1px solid {INPUT_LINE};
+    border-radius: 6px; padding: 0 10px; font-size: 12px;
+    selection-background-color: {SELECTION_BG};
+}}
+QPlainTextEdit#needEdit:hover {{ border-color: {INPUT_HOVER_LINE}; }}
+QPlainTextEdit#needEdit:focus {{ border-color: {INPUT_FOCUS_LINE}; }}
+QPlainTextEdit#needEdit:disabled {{
+    background: {INPUT_DISABLED_BG}; color: {INPUT_DISABLED_TEXT}; border-color: {LINE};
 }}
 
 QCheckBox {{ color: {BTN_TEXT}; spacing: 7px; font-size: 12px; }}
@@ -845,6 +873,7 @@ QFrame#ruleLine {{ background: {RULE_LINE}; border: none; }}
 
 QFrame#field {{ background: {FIELD_BG}; border: 1px solid {FIELD_BORDER}; border-radius: 6px; }}
 QFrame#field[focused="true"] {{ border-color: {FIELD_FOCUS}; }}
+QFrame#optionPanel {{ background: {PANEL_2}; border: 1px solid {LINE}; border-radius: 8px; }}
 QLineEdit#pathEdit {{
     background: transparent; border: none; border-radius: 0; padding: 0 10px;
     font-family: "Cascadia Mono", Consolas, "Courier New"; font-size: 12px; color: {PATH_TEXT};

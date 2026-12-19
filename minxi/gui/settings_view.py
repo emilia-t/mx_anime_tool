@@ -10,7 +10,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QTimer, Qt
+from PySide6.QtCore import QProcess, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -32,6 +32,7 @@ from ..core import btclient
 from ..core import config as config_mod
 from ..core import library as library_mod
 from ..core import llm, logfile
+from ..core import watch as watch_mod
 from . import theme
 from .console import ConsoleWidget
 from .task import Task
@@ -68,6 +69,9 @@ def _rule(parent: QWidget) -> QFrame:
 
 
 class SettingsView(QWidget):
+    # 播放器设置里的观看历史开关 / 上限改动已生效（主窗口据此刷新观看历史条与进度显示）
+    watch_changed = Signal()
+
     def __init__(
         self,
         cfg: config_mod.Config,
@@ -75,12 +79,14 @@ class SettingsView(QWidget):
         parent: QWidget | None = None,
         *,
         active_scale: int | None = None,
+        watch: watch_mod.WatchStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("page")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.cfg = cfg
         self.console = console
+        self._watch = watch
         self._tasks: list[Task] = []
         self._pending_restart = False
         self._active_scale = config_mod.normalize_ui_scale(
@@ -98,8 +104,8 @@ class SettingsView(QWidget):
         layout.addWidget(
             page_header(
                 "设置",
-                "界面大小、在线 AI 服务、文件位置与 BT 下载器；界面大小点选即保存、重启后生效，"
-                "日志目录保存后立即生效。",
+                "界面大小、在线 AI 服务、文件位置、播放器与 BT 下载器；界面大小点选即保存、"
+                "重启后生效，日志目录保存后立即生效。",
             )
         )
 
@@ -366,6 +372,77 @@ class SettingsView(QWidget):
             )
         )
 
+        # ---------------------------------------------------------- 播放器设置
+        layout.addWidget(_rule(body))
+        layout.addWidget(_section("播放器设置", body))
+        # 配置键沿用 player_resume_last；界面用「播放进度」避免和「播放集数」混淆
+        self.player_resume_last = QCheckBox("自动跳转到上次播放进度", body)
+        self.player_resume_last.setToolTip(
+            "开启后：打开看过的视频会自动跳到上次退出的播放进度继续播放。\n"
+            "关闭后：每次打开都从头开始播放（播放进度仍会记录，详情页仍显示上次进度）。"
+        )
+        self.player_resume_episode = QCheckBox("自动跳转至上次播放集数", body)
+        self.player_resume_episode.setToolTip(
+            "开启后：在动漫仓库点「立即播放」时自动打开上次观看的那一集。\n"
+            "关闭后：每次从作品详情点「立即播放」都从第 1 集开始（仍可在播放页内选集 / 切集；\n"
+            "观看历史卡片是手动点选某一集，仍播放卡片上显示的那一集）。"
+        )
+        self.player_save_history = QCheckBox("保存历史播放记录", body)
+        self.player_save_history.setToolTip(
+            "开启后：观看作品会记录到「动漫仓库」顶部的观看历史条（同一部作品只留一条，最近看的在最前）。\n"
+            "关闭后：不再新增观看历史，也不再更新已有历史条目的进度；\n"
+            "各视频的播放进度与续播仍照常记录（不受影响）。"
+        )
+        # 勾选框各占一行、左对齐（与单行时一样只占文字宽度，不整行横拉）
+        player_options = QVBoxLayout()
+        player_options.setContentsMargins(0, 0, 0, 0)
+        player_options.setSpacing(8)
+        for checkbox in (
+            self.player_resume_last,
+            self.player_resume_episode,
+            self.player_save_history,
+        ):
+            checkbox_row = QHBoxLayout()
+            checkbox_row.setContentsMargins(0, 0, 0, 0)
+            checkbox_row.setSpacing(0)
+            checkbox_row.addWidget(checkbox, 0)
+            checkbox_row.addStretch(1)
+            player_options.addLayout(checkbox_row)
+
+        self.player_history_limit = NoWheelSpinBox(body)
+        self.player_history_limit.setRange(
+            watch_mod.HISTORY_LIMIT_MIN, watch_mod.HISTORY_LIMIT_MAX
+        )
+        self.player_history_limit.setValue(watch_mod.HISTORY_LIMIT)
+        self.player_history_limit.setSuffix(" 条")
+        self.player_history_limit.setMaximumWidth(110)
+        self.player_history_limit.setToolTip(
+            "观看历史最多保留多少部作品（同一部作品只占一条，新看的挤掉最旧的）。\n"
+            f"默认 {watch_mod.HISTORY_LIMIT}，可填 {watch_mod.HISTORY_LIMIT_MIN}~"
+            f"{watch_mod.HISTORY_LIMIT_MAX}；调小后立即裁掉超出部分。"
+        )
+        history_row = QHBoxLayout()
+        history_row.setContentsMargins(0, 0, 0, 0)
+        history_row.setSpacing(8)
+        history_row.addWidget(QLabel("最大保存数量", body), 0)
+        history_row.addWidget(self.player_history_limit, 0)
+        history_row.addStretch(1)
+        player_options.addLayout(history_row)
+
+        self.player_save_history.toggled.connect(self._sync_history_limit_enabled)
+        layout.addLayout(player_options)
+        layout.addWidget(
+            _hint(
+                "· 自动跳转到上次播放进度：打开看过的视频时接着上次的播放进度播放（按视频记忆，"
+                "临近结尾视为看完从头开始；关闭后从头播放，进度照常记录）。\n"
+                "· 自动跳转至上次播放集数：点「立即播放」时打开上次观看的那一集；"
+                "取消后每次都从第 1 集开始播放。\n"
+                "· 保存历史播放记录：是否记录「动漫仓库」顶部的观看历史条；关闭后不再新增 / 更新历史，"
+                "播放进度与续播照常记录。「最大保存数量」控制历史条最多保留多少部作品。",
+                body,
+            )
+        )
+
         # ---------------------------------------------------------- BT 下载器
         layout.addWidget(_rule(body))
         layout.addWidget(_section("动漫番剧下载 / BT 下载器", body))
@@ -579,6 +656,22 @@ class SettingsView(QWidget):
             return True
         if self.lib_index_edit.text().strip() != (cfg.library_index_path or "").strip():
             return True
+        if bool(self.player_resume_last.isChecked()) != bool(
+            getattr(cfg, "player_resume_last", True)
+        ):
+            return True
+        if bool(self.player_resume_episode.isChecked()) != bool(
+            getattr(cfg, "player_resume_episode", True)
+        ):
+            return True
+        if bool(self.player_save_history.isChecked()) != bool(
+            getattr(cfg, "player_save_history", True)
+        ):
+            return True
+        if self.player_history_limit.value() != watch_mod.normalize_history_limit(
+            getattr(cfg, "player_history_limit", watch_mod.HISTORY_LIMIT)
+        ):
+            return True
         if self.cfg_edit.text().strip() != str(config_mod.config_path()):
             return True
         if self._selected_scale() != config_mod.normalize_ui_scale(cfg.ui_scale):
@@ -602,6 +695,21 @@ class SettingsView(QWidget):
         self.lib_tv_edit.setText(self.cfg.library_tv_root)
         self.lib_movie_edit.setText(self.cfg.library_movie_root)
         self.lib_index_edit.setText(self.cfg.library_index_path)
+        self.player_resume_last.setChecked(
+            bool(getattr(self.cfg, "player_resume_last", True))
+        )
+        self.player_resume_episode.setChecked(
+            bool(getattr(self.cfg, "player_resume_episode", True))
+        )
+        self.player_save_history.setChecked(
+            bool(getattr(self.cfg, "player_save_history", True))
+        )
+        self.player_history_limit.setValue(
+            watch_mod.normalize_history_limit(
+                getattr(self.cfg, "player_history_limit", watch_mod.HISTORY_LIMIT)
+            )
+        )
+        self._sync_history_limit_enabled(self.player_save_history.isChecked())
         self._refresh_path_note()
 
         self.engine_combo.blockSignals(True)
@@ -666,6 +774,10 @@ class SettingsView(QWidget):
         self._status_level = level
         self._apply_status()
         self.status.setText(text)
+
+    def _sync_history_limit_enabled(self, checked: bool) -> None:
+        """不保存历史时，「最大保存数量」输入框置灰（数值仍保留，重新勾选即可恢复）。"""
+        self.player_history_limit.setEnabled(bool(checked))
 
     def _toggle_key(self, show: bool) -> None:
         self.key_edit.setEchoMode(QLineEdit.Normal if show else QLineEdit.Password)
@@ -1042,6 +1154,12 @@ class SettingsView(QWidget):
         self.cfg.library_tv_root = tv_root
         self.cfg.library_movie_root = movie_root
         self.cfg.library_index_path = index_value
+        self.cfg.player_resume_last = self.player_resume_last.isChecked()
+        self.cfg.player_resume_episode = self.player_resume_episode.isChecked()
+        self.cfg.player_save_history = self.player_save_history.isChecked()
+        self.cfg.player_history_limit = watch_mod.normalize_history_limit(
+            self.player_history_limit.value()
+        )
 
         if moving:
             ok, message, old_path = config_mod.relocate(target, self.cfg)
@@ -1074,6 +1192,8 @@ class SettingsView(QWidget):
 
         # 日志目录即时换过去，不必重启
         logfile.set_dir(log_value)
+        # 观看历史开关 / 上限立即生效：裁剪超出部分、落盘并刷新界面
+        self._apply_watch_settings()
         self._refresh_path_note()
         self.reload()
 
@@ -1100,6 +1220,18 @@ class SettingsView(QWidget):
                 "ok",
             )
         return True
+
+    def _apply_watch_settings(self) -> None:
+        """把「保存历史播放记录 / 最大保存数量」应用到共享的观看记录实例。"""
+        if self._watch is None:
+            return
+        self._watch.configure(
+            save_history=bool(getattr(self.cfg, "player_save_history", True)),
+            history_limit=getattr(self.cfg, "player_history_limit", watch_mod.HISTORY_LIMIT),
+        )
+        if self._watch.dirty:
+            self._watch.flush()
+        self.watch_changed.emit()
 
     def test(self) -> None:
         cfg = self._collect()

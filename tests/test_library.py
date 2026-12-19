@@ -286,6 +286,112 @@ class TestLocalBuild(LibraryTestBase):
         self.assertEqual(series[0]["metadata"]["id"], 11)
         self.assertIsNone(series[1]["metadata"])
 
+    def test_rebuild_after_folder_rename_preserves_metadata_and_work_id(self) -> None:
+        old_dir = self.movie / "起风了"
+        video = _touch(old_dir / "[G] The Wind Rises [BD].mkv", b"video-bytes")
+        _touch(old_dir / "release.torrent", b"torrent")
+        old = library.build(library.scan(str(self.tv), str(self.movie)), mode="local")
+        work = next(w for w in old["works"] if w["id"] == "movie:起风了")
+        work["metadata"] = {
+            "id": 56846,
+            "name_cn": "起风了",
+            "cover_file": "covers/56846.jpg",
+            "manual": True,
+        }
+        new_dir = self.movie / "起风了_改名测试"
+        old_dir.rename(new_dir)
+
+        rebuilt = library.build(
+            library.scan(str(self.tv), str(self.movie)), mode="local", existing=old
+        )
+        self.assertEqual(len(rebuilt["works"]), 1)
+        renamed = rebuilt["works"][0]
+        # 文件夹改名：沿用旧 id，元数据与封面缓存不丢，资源 id / 路径跟到新目录
+        self.assertEqual(renamed["id"], "movie:起风了")
+        self.assertEqual(renamed["folder"], "起风了_改名测试")
+        self.assertEqual(renamed["path"], str(new_dir))
+        self.assertEqual(renamed["metadata"]["id"], 56846)
+        self.assertTrue(renamed["metadata"]["manual"])
+        self.assertEqual(renamed["resources"][0]["rel"], "[G] The Wind Rises [BD].mkv")
+        self.assertEqual(
+            renamed["resources"][0]["id"], "movie:起风了|[G] The Wind Rises [BD].mkv"
+        )
+        self.assertEqual(library.play_target(renamed), new_dir / video.name)
+        self.assertEqual(
+            [p.name for p in library.work_video_paths(renamed, existing_only=True)],
+            [video.name],
+        )
+        # 原地旧目录已不存在，旧 id 没有重复作品
+        self.assertEqual([w["id"] for w in rebuilt["works"]], ["movie:起风了"])
+
+    def test_rebuild_after_folder_rename_keeps_split_series_ids(self) -> None:
+        base = self.tv / "旧系列"
+        _touch(base / "第一季" / "[G] Series [01][BD].mkv", b"first")
+        _touch(base / "第二季" / "[G] Series [01][BD].mkv", b"second")
+        old = library.build(library.scan(str(self.tv), str(self.movie)), mode="local")
+        series = sorted(
+            (w for w in old["works"] if w.get("series_id")),
+            key=lambda w: w.get("season_index", 0),
+        )
+        self.assertEqual([w["id"] for w in series], ["tv:旧系列", "tv:旧系列#第二季"])
+        series[0]["metadata"] = {"id": 1, "name_cn": "旧系列 第一季"}
+        series[1]["metadata"] = {"id": 2, "name_cn": "旧系列 第二季"}
+        base.rename(self.tv / "新系列")
+
+        rebuilt = library.build(
+            library.scan(str(self.tv), str(self.movie)), mode="local", existing=old
+        )
+        after = sorted(
+            (w for w in rebuilt["works"] if w.get("series_id")),
+            key=lambda w: w.get("season_index", 0),
+        )
+        self.assertEqual([w["id"] for w in after], ["tv:旧系列", "tv:旧系列#第二季"])
+        self.assertEqual([w["series_id"] for w in after], ["tv:旧系列", "tv:旧系列"])
+        self.assertEqual([w["metadata"]["id"] for w in after], [1, 2])
+        self.assertEqual(
+            [w["resources"][0]["rel"] for w in after],
+            ["第一季/[G] Series [01][BD].mkv", "第二季/[G] Series [01][BD].mkv"],
+        )
+        self.assertTrue(all(str(self.tv / "新系列") in w["path"] for w in after))
+
+    def test_rebuild_after_video_rename_or_delete_updates_resources(self) -> None:
+        work_dir = self.movie / "起风了"
+        video = _touch(work_dir / "old_video.mkv", b"movie-bytes")
+        _touch(work_dir / "release.torrent", b"torrent")
+        old = library.build(library.scan(str(self.tv), str(self.movie)), mode="local")
+        old["works"][0]["metadata"] = {"id": 56846, "name_cn": "起风了"}
+
+        # 改名：同目录同 id，元数据保留，资源 rel 跟到新文件名
+        renamed = work_dir / "new_video.mkv"
+        video.rename(renamed)
+        rebuilt = library.build(
+            library.scan(str(self.tv), str(self.movie)), mode="local", existing=old
+        )
+        work = rebuilt["works"][0]
+        self.assertEqual(work["id"], "movie:起风了")
+        self.assertEqual(work["metadata"]["id"], 56846)
+        self.assertEqual([r["rel"] for r in work["resources"]], ["new_video.mkv"])
+        self.assertEqual(work["stats"]["movie_count"], 1)
+        self.assertEqual(library.play_target(work), renamed)
+
+        # 删除：作品仍在（只剩种子），资源清空、元数据保留，各动作优雅降级
+        renamed.unlink()
+        rebuilt_deleted = library.build(
+            library.scan(str(self.tv), str(self.movie)), mode="local", existing=rebuilt
+        )
+        empty = rebuilt_deleted["works"][0]
+        self.assertEqual(empty["id"], "movie:起风了")
+        self.assertEqual(empty["metadata"]["id"], 56846)
+        self.assertEqual(empty["resources"], [])
+        self.assertEqual([a["rel"] for a in empty["accessories"]], ["release.torrent"])
+        self.assertEqual(empty["stats"]["video_count"], 0)
+        self.assertEqual(empty["stats"]["movie_count"], 0)
+        self.assertEqual(empty["stats"]["total_size"], len(b"torrent"))
+        self.assertIsNone(library.play_target(empty))
+        self.assertEqual(library.work_episodes(empty), [])
+        self.assertEqual(library.subtitle_search_scope(empty), ("", []))
+        self.assertEqual(library.work_video_paths(empty, existing_only=False), [])
+
 
 class TestWorkActions(LibraryTestBase):
     def _make_work(self, folder: str = "异世界舅舅") -> tuple[dict, Path]:

@@ -23,6 +23,7 @@ from ..core import cleanup
 from ..core import library as library_mod
 from ..core import execute, fs, journal as journal_mod, lang, llm, logfile, pipeline, split
 from ..core import subcheck
+from ..core import subextract
 from ..core import subsearch
 from . import output
 
@@ -232,6 +233,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     grab_check.add_argument("--yes", action="store_true", help="确认下载并写盘（不给则只预演）")
     grab_check.add_argument("--json", action="store_true", help="输出 JSON")
+
+    # ---------------------------------------------------------- MKV 内嵌字幕提取
+
+    extract_sub = sub.add_parser(
+        "subextract",
+        help="MKV内嵌字幕提取：递归导出 .mkv 的全部内嵌字幕到视频同级目录（不覆盖已有文件）",
+    )
+    extract_sub.add_argument("path", nargs="?", default=".", help="要扫描的目录，默认当前目录")
+    extract_sub.add_argument("--json", action="store_true", help="输出 JSON")
 
     # ---------------------------------------------------------- 文件批量删除
 
@@ -1283,6 +1293,19 @@ def _cleanup_scan_json(scan: cleanup.CleanScan) -> dict:
     }
 
 
+def _cmd_subextract(args: argparse.Namespace, out: OutFn) -> int:
+    """递归提取目录下 .mkv 的全部内嵌字幕；输出逐条成功 / 跳过 / 失败与汇总日志。"""
+    report = subextract.extract_dir(args.path)
+    if args.json:
+        output.emit_json(report.to_dict(), out)
+    else:
+        for text, level in subextract.log_entries(report):
+            out(text, level)
+    if not report.ok or report.failed or not report.files:
+        return EXIT_FAILED
+    return EXIT_OK
+
+
 def _cmd_cleanup_scan(args: argparse.Namespace, out: OutFn) -> int:
     scan = cleanup.scan(args.path, recursive=args.recursive)
     if not scan.root.is_dir():
@@ -2161,6 +2184,9 @@ def run(argv: list[str], out: OutFn | None = None) -> int:
             return _cmd_split_run(args, out)
         parser.parse_args(["split", "--help"])
         return EXIT_USAGE
+
+    if args.command == "subextract":
+        return _cmd_subextract(args, out)
 
     if args.command == "cleanup":
         verb = getattr(args, "verb", None)

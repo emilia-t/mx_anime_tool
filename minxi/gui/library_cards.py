@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
@@ -42,8 +43,8 @@ from PySide6.QtWidgets import (
 
 from ..core import config as config_mod
 from ..core import library as library_mod
+from ..core import watch as watch_mod
 from . import theme
-from .widgets import page_header
 
 CARD_HEIGHT = 153
 CARD_RADIUS = 14.0
@@ -218,6 +219,139 @@ def _draw_star(painter: QPainter, cx: float, cy: float, radius: float, color: QC
 
 
 # ------------------------------------------------------------------ 卡片
+
+
+class HistoryChip(QWidget):
+    """观看历史里的一条：作品名 / 集数 · 上次进度 + 细进度条，点击继续播放。"""
+
+    clicked = Signal(str, str)  # work_id, video path
+
+    WIDTH = 216
+    HEIGHT = 50
+
+    def __init__(self, entry: dict, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.entry = dict(entry)
+        self.work_id = str(entry.get("work_id") or "")
+        self.path = str(entry.get("path") or "")
+        self.title = str(entry.get("title") or "").strip() or "（未命名）"
+        self.episode = str(entry.get("episode_label") or "").strip() or "正片"
+        self.position_ms = int(entry.get("position_ms") or 0)
+        self.duration_ms = int(entry.get("duration_ms") or 0)
+        self._hovered = False
+        self._pressed = False
+        self.setFixedSize(self.WIDTH, self.HEIGHT)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip(self._tooltip())
+
+    def _tooltip(self) -> str:
+        pos = watch_mod.format_clock(self.position_ms)
+        dur = watch_mod.format_clock(self.duration_ms) if self.duration_ms else "--:--:--"
+        return (
+            f"{self.title}\n"
+            f"{self.episode} · 上次看到 {pos} / {dur}\n"
+            "点击继续播放"
+        )
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        painter = QPainter(self)
+        painter.setRenderHints(
+            QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing
+        )
+        width = float(self.width())
+        height = float(self.height())
+        body = QPainterPath()
+        body.addRoundedRect(QRectF(0.5, 0.5, width - 1.0, height - 1.0), 9.0, 9.0)
+        painter.fillPath(body, theme.qc("PANEL"))
+        border = theme.qc("TEAL") if (self._hovered or self._pressed) else theme.qc("LINE_2")
+        painter.setPen(QPen(border, 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(body)
+
+        # 左侧播放圆标
+        cx, cy = 21.0, height / 2.0 - 2.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(theme.qc("TEAL"))
+        painter.drawEllipse(QPointF(cx, cy), 10.5, 10.5)
+        painter.setBrush(theme.qc("TEAL_INK"))
+        painter.drawPolygon(
+            [
+                QPointF(cx - 3.0, cy - 4.8),
+                QPointF(cx + 4.8, cy),
+                QPointF(cx - 3.0, cy + 4.8),
+            ]
+        )
+
+        text_x = 37.0
+        text_w = max(24.0, width - text_x - 10.0)
+        title_font = theme.ui_font(11.5, 600)
+        painter.setFont(title_font)
+        painter.setPen(theme.qc("TEXT"))
+        painter.drawText(
+            QRectF(text_x, 6.0, text_w, 17.0),
+            _ALIGN_LEFT,
+            QFontMetrics(title_font).elidedText(
+                self.title, Qt.TextElideMode.ElideRight, int(text_w)
+            ),
+        )
+        sub_font = theme.ui_font(10, 500)
+        painter.setFont(sub_font)
+        painter.setPen(theme.qc("MUTED"))
+        sub_text = f"{self.episode} · {watch_mod.format_clock(self.position_ms)}"
+        painter.drawText(
+            QRectF(text_x, 24.0, text_w, 14.0),
+            _ALIGN_LEFT,
+            QFontMetrics(sub_font).elidedText(
+                sub_text, Qt.TextElideMode.ElideRight, int(text_w)
+            ),
+        )
+
+        # 底部细进度条
+        bar_x = 10.0
+        bar_w = max(1.0, width - 20.0)
+        bar_y = height - 6.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(theme.qc("LINE_2"))
+        painter.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, 2.4), 1.2, 1.2)
+        if self.duration_ms > 0 and self.position_ms > 0:
+            ratio = max(0.0, min(1.0, self.position_ms / float(self.duration_ms)))
+            if ratio > 0:
+                painter.setBrush(theme.qc("TEAL"))
+                painter.drawRoundedRect(
+                    QRectF(bar_x, bar_y, max(2.0, bar_w * ratio), 2.4), 1.2, 1.2
+                )
+        painter.end()
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed:
+            was_inside = self.rect().contains(event.position().toPoint())
+            self._pressed = False
+            self.update()
+            if was_inside:
+                self.clicked.emit(self.work_id, self.path)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class WorkCard(QWidget):
@@ -627,32 +761,61 @@ class WorkCard(QWidget):
 # ------------------------------------------------------------------ 卡片页
 
 
+class _HistoryScrollArea(QScrollArea):
+    """观看历史横向滚动区：鼠标滚轮 / 触控板纵向滑动映射为左右滚动。"""
+
+    def handle_wheel(self, event) -> bool:
+        """处理一次滚轮事件：有横向溢出时映射为左右滚动并返回 True。"""
+        bar = self.horizontalScrollBar()
+        if bar.maximum() <= 0:
+            return False
+        delta = event.angleDelta()
+        dx = delta.x()
+        dy = delta.y()
+        if dx == 0 and dy == 0:
+            pixel = event.pixelDelta()
+            dx = pixel.x()
+            dy = pixel.y()
+        # 滚轮向下 / 触控板向下 → 向右浏览更早的历史；向上 → 向左。
+        step = dx if dx != 0 else dy
+        if step:
+            bar.setValue(bar.value() - int(step))
+        event.accept()
+        return True
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if not self.handle_wheel(event):
+            event.ignore()
+
+
 class CardsPage(QWidget):
     """卡片列表页：顶部类型筛选 + 情报卡网格。"""
 
     work_activated = Signal(str)
     work_menu = Signal(str, object)
     work_selected = Signal(str)
+    history_activated = Signal(str, str)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        watch: watch_mod.WatchStore | None = None,
+    ) -> None:
         super().__init__(parent)
         self._library: dict | None = None
         self._index_path: Path = library_mod.resolve_index_path(None)
+        self._watch = watch if watch is not None else watch_mod.WatchStore()
         self._cards: list[WorkCard] = []
+        self._history_chips: list[HistoryChip] = []
         self._empty: QLabel | None = None
         self._filter = "all"
         self._selected_id: str | None = None
         self._cols = 0
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setContentsMargins(22, 14, 22, 18)
         layout.setSpacing(10)
-        layout.addWidget(
-            page_header(
-                "动漫仓库",
-                "以封面和资源概况浏览已构建索引里的全部作品；单击卡片在右侧展开详情，双击到「动漫管理」页查看资源明细，顶部按番剧 / 剧场版筛选。",
-            )
-        )
 
         filter_row = QHBoxLayout()
         filter_row.setSpacing(10)
@@ -677,12 +840,60 @@ class CardsPage(QWidget):
             self._filter_buttons[key] = button
         self._filter_buttons["all"].setChecked(True)
 
+        self.search_edit = QLineEdit(self)
+        self.search_edit.setObjectName("cardsSearch")
+        self.search_edit.setPlaceholderText("搜索作品名 / 原名 / 文件名 / 字幕组…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setMinimumWidth(170)
+        self.search_edit.setMaximumWidth(300)
+        self.search_edit.setToolTip("按作品名、原名、AI 标题、文件名、字幕组等筛选仓库卡片")
+        self.search_edit.textChanged.connect(self._on_search_changed)
+
         self.meta_label = QLabel("", self)
         self.meta_label.setProperty("role", "hint")
         filter_row.addWidget(self.filter_bar, 0)
+        filter_row.addSpacing(8)
+        filter_row.addWidget(self.search_edit, 0)
         filter_row.addStretch(1)
         filter_row.addWidget(self.meta_label, 0)
         layout.addLayout(filter_row)
+
+        # 观看历史：横向滚动的最近观看作品（点击继续播放）
+        self.history_bar = QFrame(self)
+        self.history_bar.setObjectName("cardsHistory")
+        self.history_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        history_bar_layout = QHBoxLayout(self.history_bar)
+        history_bar_layout.setContentsMargins(12, 8, 10, 8)
+        history_bar_layout.setSpacing(10)
+        self.history_caption = QLabel("观看历史", self.history_bar)
+        self.history_caption.setObjectName("historyCaption")
+        self.history_hint = QLabel(
+            "还没有观看记录：在作品详情点「立即播放」后会出现在这里", self.history_bar
+        )
+        self.history_hint.setObjectName("historyHint")
+        self.history_scroll = _HistoryScrollArea(self.history_bar)
+        self.history_scroll.setObjectName("historyScroll")
+        self.history_scroll.setWidgetResizable(True)
+        self.history_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.history_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.history_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.history_scroll.setFixedHeight(HistoryChip.HEIGHT + 2)
+        self.history_scroll.horizontalScrollBar().rangeChanged.connect(
+            self._on_history_range_changed
+        )
+        self.history_scroll.viewport().installEventFilter(self)
+        self.history_scroll.installEventFilter(self)
+        self.history_host = QWidget()
+        self.history_host.setObjectName("historyHost")
+        self.history_host.installEventFilter(self)
+        self.history_layout = QHBoxLayout(self.history_host)
+        self.history_layout.setContentsMargins(0, 0, 0, 0)
+        self.history_layout.setSpacing(8)
+        self.history_scroll.setWidget(self.history_host)
+        history_bar_layout.addWidget(self.history_caption, 0)
+        history_bar_layout.addWidget(self.history_scroll, 1)
+        history_bar_layout.addWidget(self.history_hint, 0)
+        layout.addWidget(self.history_bar)
 
         self.scroll = QScrollArea(self)
         self.scroll.setWidgetResizable(True)
@@ -708,6 +919,7 @@ class CardsPage(QWidget):
 
         self.scroll.viewport().installEventFilter(self)
         self.refresh_theme()
+        self.refresh_history()
 
     # -- 对外
 
@@ -715,6 +927,7 @@ class CardsPage(QWidget):
         self._library = library if isinstance(library, dict) else None
         self._index_path = index_path
         self._rebuild()
+        self.refresh_history()
 
     def current_filter(self) -> str:
         return self._filter
@@ -730,6 +943,65 @@ class CardsPage(QWidget):
         self._filter = key
         self._rebuild()
         self.scroll.verticalScrollBar().setValue(0)
+
+    def _on_search_changed(self, *_args) -> None:
+        if isinstance(self._library, dict):
+            self._rebuild()
+            self.scroll.verticalScrollBar().setValue(0)
+
+    def refresh_history(self) -> None:
+        """重建观看历史条（读取共享的 WatchStore 内存数据）。"""
+        while self.history_layout.count():
+            item = self.history_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self._history_chips = []
+        entries = self._watch.history()
+        if not entries:
+            self.history_scroll.hide()
+            self.history_scroll.setFixedHeight(HistoryChip.HEIGHT + 2)
+            if not getattr(self._watch, "save_history", True):
+                self.history_hint.setText(
+                    "已关闭「保存历史播放记录」，不会记录观看历史（可在 设置 → 播放器设置 中开启）"
+                )
+            else:
+                self.history_hint.setText(
+                    "还没有观看记录：在作品详情点「立即播放」后会出现在这里"
+                )
+            self.history_hint.show()
+            return
+        self.history_hint.hide()
+        self.history_scroll.show()
+        for entry in entries:
+            chip = HistoryChip(entry, self.history_host)
+            chip.installEventFilter(self)
+            chip.clicked.connect(self.history_activated.emit)
+            self.history_layout.addWidget(chip, 0)
+            self._history_chips.append(chip)
+        self.history_layout.addStretch(1)
+        QTimer.singleShot(0, self._sync_history_height)
+
+    def _on_history_range_changed(self, _minimum: int, maximum: int) -> None:
+        self._sync_history_height(maximum)
+        QTimer.singleShot(0, self._sync_history_height)
+
+    def _sync_history_height(self, maximum: int | None = None) -> None:
+        """有横向溢出时给滚动条单独留出高度，避免压住历史卡片底部进度条。"""
+        scroll = self.history_scroll
+        if maximum is None:
+            maximum = scroll.horizontalScrollBar().maximum()
+        extra = 0
+        if maximum > 0:
+            bar = scroll.horizontalScrollBar()
+            extra = max(8, bar.sizeHint().height())
+        target = HistoryChip.HEIGHT + 2 + extra
+        if scroll.minimumHeight() != target or scroll.maximumHeight() != target:
+            scroll.setFixedHeight(target)
+
+    def history_count(self) -> int:
+        return len(self._history_chips)
 
     def select(self, work_id: str | None) -> None:
         self._selected_id = work_id
@@ -759,6 +1031,8 @@ class CardsPage(QWidget):
         self._apply_status_style()
         for card in self._cards:
             card.update()
+        for chip in self._history_chips:
+            chip.update()
 
     def set_status(self, text: str, level: str = "") -> None:
         self._status_level = level
@@ -808,10 +1082,45 @@ QPushButton:disabled {{
         )
         self.meta_label.style().unpolish(self.meta_label)
         self.meta_label.style().polish(self.meta_label)
+        self.history_bar.setStyleSheet(
+            f"""
+QFrame#cardsHistory {{
+    background: {theme.PANEL_2};
+    border: 1px solid {theme.LINE};
+    border-radius: 10px;
+}}
+QLabel#historyCaption {{
+    color: {theme.TEXT_2}; font-size: 12px; font-weight: 600; background: transparent;
+}}
+QLabel#historyHint {{
+    color: {theme.MUTED}; font-size: 11.5px; background: transparent;
+}}
+QScrollArea#historyScroll {{
+    background: transparent; border: none;
+}}
+QScrollArea#historyScroll QWidget#qt_scrollarea_viewport {{
+    background: transparent;
+}}
+QWidget#historyHost {{ background: transparent; }}
+"""
+        )
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
-        if watched is self.scroll.viewport() and event.type() == QEvent.Type.Resize:
-            self._relayout()
+        etype = event.type()
+        if etype == QEvent.Type.Wheel:
+            history_scroll = getattr(self, "history_scroll", None)
+            if history_scroll is not None and (
+                watched is history_scroll
+                or watched is history_scroll.viewport()
+                or watched is getattr(self, "history_host", None)
+                or isinstance(watched, HistoryChip)
+            ):
+                if history_scroll.handle_wheel(event):
+                    return True
+        elif etype == QEvent.Type.Resize:
+            scroll = getattr(self, "scroll", None)
+            if scroll is not None and watched is scroll.viewport():
+                self._relayout()
         return super().eventFilter(watched, event)
 
     def _columns(self) -> int:
@@ -847,6 +1156,13 @@ QPushButton:disabled {{
             button.setText(f"{base} {counts.get(key, 0)}")
             button.setEnabled(has_library)
 
+        query = self.search_edit.text().strip()
+        key = self._filter if self._filter in self._filter_buttons else "all"
+        filtered = (
+            library_mod.search_works(self._library, query, category=key)
+            if has_library
+            else []
+        )
         if has_library:
             matched = sum(
                 1
@@ -856,9 +1172,10 @@ QPushButton:disabled {{
             covers = sum(
                 1 for work in works if library_mod.cover_path(self._index_path, work.get("metadata"))
             )
-            self.meta_label.setText(
-                f"已匹配元数据 {matched} / {len(works)} · 封面缓存 {covers}"
-            )
+            summary = f"已匹配元数据 {matched} / {len(works)} · 封面缓存 {covers}"
+            if query:
+                summary = f"匹配 {len(filtered)} / {len(works)} · {summary}"
+            self.meta_label.setText(summary)
         else:
             self.meta_label.setText("")
 
@@ -867,21 +1184,19 @@ QPushButton:disabled {{
             self._show_empty(
                 "还没有索引：请先到左侧「动漫管理」页扫描并构建，作品卡片会出现在这里。"
             )
-        else:
-            key = self._filter if self._filter in self._filter_buttons else "all"
-            filtered = [
-                work for work in works if key == "all" or work.get("category") == key
-            ]
-            if not filtered:
-                self._show_empty("这个分类下还没有作品。")
+        elif not filtered:
+            if query:
+                self._show_empty(f"没有找到匹配「{query}」的作品，换个关键词试试。")
             else:
-                for work in filtered:
-                    card = WorkCard(work, self._index_path, self.host)
-                    card.clicked.connect(self._on_card_clicked)
-                    card.activated.connect(self.work_activated.emit)
-                    card.menu_requested.connect(self.work_menu.emit)
-                    card.set_selected(card.work_id == self._selected_id)
-                    self._cards.append(card)
+                self._show_empty("这个分类下还没有作品。")
+        else:
+            for work in filtered:
+                card = WorkCard(work, self._index_path, self.host)
+                card.clicked.connect(self._on_card_clicked)
+                card.activated.connect(self.work_activated.emit)
+                card.menu_requested.connect(self.work_menu.emit)
+                card.set_selected(card.work_id == self._selected_id)
+                self._cards.append(card)
         self._relayout(force=True)
 
     def _show_empty(self, text: str) -> None:
@@ -919,26 +1234,31 @@ class WarehouseView(QWidget):
     open_in_library = Signal(str)
     work_selected = Signal(str)
     metadata_changed = Signal(str)
+    history_activated = Signal(str, str)
 
     def __init__(
         self,
         console,
         cfg: config_mod.Config,
         parent: QWidget | None = None,
+        *,
+        watch: watch_mod.WatchStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("page")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.console = console
         self.cfg = cfg
+        self._watch = watch if watch is not None else watch_mod.WatchStore()
         self._library: dict | None = None
         self._work_by_id: dict[str, dict] = {}
         self._index_path: Path = library_mod.resolve_index_path(cfg.library_index_path)
 
-        self.cards = CardsPage(self)
+        self.cards = CardsPage(self, watch=self._watch)
         self.cards.work_activated.connect(self._on_work_activated)
         self.cards.work_menu.connect(self._on_card_menu)
         self.cards.work_selected.connect(self._on_card_selected)
+        self.cards.history_activated.connect(self.history_activated.emit)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -951,6 +1271,10 @@ class WarehouseView(QWidget):
         """进入页面时重新读取索引路径并加载最新索引。"""
         self._index_path = library_mod.resolve_index_path(self.cfg.library_index_path)
         self._install(library_mod.load_index(self.cfg.library_index_path))
+        self.cards.refresh_history()
+
+    def refresh_history(self) -> None:
+        self.cards.refresh_history()
 
     def refresh_theme(self) -> None:
         self.cards.refresh_theme()

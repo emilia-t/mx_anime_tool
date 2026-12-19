@@ -32,6 +32,12 @@ TOOLS: tuple[ToolSpec, ...] = (
         ready=True,
     ),
     ToolSpec(
+        "subextract",
+        "MKV内嵌字幕提取",
+        "递归扫描目录下所有 .mkv，把全部内嵌字幕流导出到视频同级目录（.extractmx 命名，不覆盖已有文件）",
+        ready=True,
+    ),
+    ToolSpec(
         "cleanup",
         "文件批量删除",
         "按文件类型统计目录内容，勾选后删除或丢进回收站",

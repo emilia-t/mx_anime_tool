@@ -59,6 +59,9 @@ HELP_TEXT = """可用命令
   subcheck scan <视频目录> [-r] [--csv 文件]     检查每个视频有没有字幕
   subcheck search "作品名" [--source assrt,dmhy]  在线搜字幕
   subcheck grab "作品名" --index N --video-dir 目录 --yes
+  subextract <目录> [--json]                    递归提取目录下所有 .mkv 的内嵌字幕到同目录
+            输出：基础名.extractmx.语言代码.扩展名（如 anime[01].extractmx.jp.ass）
+            多流重名加 .s01/.s02；目标已存在则跳过不覆盖；语言未知用 .cc
   cleanup scan <目录> [-r]                       按文件类型统计数量与体积
   cleanup delete <目录> --ext mkv,srt [-r] [--trash] --yes
             不给 --yes 只预演；--trash 丢回收站，否则永久删除

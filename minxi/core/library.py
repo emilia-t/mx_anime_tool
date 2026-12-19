@@ -1370,6 +1370,66 @@ def series_works(library: dict | None, work: dict | None) -> list[dict]:
     return members
 
 
+def _file_signature(pairs) -> tuple[tuple[str, int], ...] | None:
+    """把 (相对路径, 大小) 排成稳定的内容指纹，用来识别「文件夹改名」后的同一部作品。"""
+    items: list[tuple[str, int]] = []
+    for rel, size in pairs:
+        text = str(rel or "").strip().replace("\\", "/")
+        if not text:
+            continue
+        try:
+            number = max(0, int(size or 0))
+        except (TypeError, ValueError):
+            number = 0
+        items.append((text, number))
+    if not items:
+        return None
+    return tuple(sorted(items))
+
+
+def _scan_part_signature(part: dict) -> tuple[tuple[str, int], ...] | None:
+    """扫描结果（拆分后的单部作品）里全部文件的 (rel, size) 指纹。"""
+    if not isinstance(part, dict):
+        return None
+    files = part.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+    return _file_signature(
+        (item.get("rel"), item.get("size"))
+        for item in files
+        if isinstance(item, dict) and item.get("rel")
+    )
+
+
+def _indexed_work_signature(work: dict) -> tuple[tuple[str, int], ...] | None:
+    """旧索引里某部作品覆盖的全部文件 (rel, size) 指纹（从资源 / 字幕 / 附件还原）。"""
+    if not isinstance(work, dict):
+        return None
+    pairs: list[tuple[object, object]] = []
+    for resource in work.get("resources") or []:
+        if not isinstance(resource, dict):
+            continue
+        kind = resource.get("kind")
+        if kind == "cd":
+            for track in resource.get("tracks") or []:
+                if isinstance(track, dict) and track.get("rel"):
+                    pairs.append((track.get("rel"), track.get("size")))
+            continue
+        if kind != "video":
+            continue
+        pairs.append((resource.get("rel"), resource.get("size")))
+        for sub in resource.get("external_subtitles") or []:
+            if isinstance(sub, dict) and sub.get("rel"):
+                pairs.append((sub.get("rel"), sub.get("size")))
+        for sidecar in resource.get("audio_sidecars") or []:
+            if isinstance(sidecar, dict) and sidecar.get("rel"):
+                pairs.append((sidecar.get("rel"), sidecar.get("size")))
+    for accessory in work.get("accessories") or []:
+        if isinstance(accessory, dict) and accessory.get("rel"):
+            pairs.append((accessory.get("rel"), accessory.get("size")))
+    return _file_signature(pairs)
+
+
 def build(
     scan_result: dict,
     *,
@@ -1394,6 +1454,8 @@ def build(
     works: list[dict] = []
     scan_works = scan_result.get("works", [])
     total = len(scan_works)
+    # 先拆季并给每个条目找旧索引里的同 id 作品；找不到的再按「文件内容指纹」识别改名文件夹
+    plans: list[list] = []
     for index, scan_work in enumerate(scan_works, 1):
         parts = _split_scan_work(scan_work)
         if len(parts) > 1:
@@ -1403,7 +1465,46 @@ def build(
             )
         for part in parts:
             _log(log, f"[{index}/{total}] 构建 {part.get('title', '')}")
-            works.append(_build_work(part, old_works.get(part.get("id"))))
+            plans.append([part, old_works.get(part.get("id"))])
+
+    natural_ids = {str(part.get("id") or "") for part, _old in plans}
+    used_old_ids = {
+        str(old.get("id") or "") for _part, old in plans if isinstance(old, dict)
+    }
+    pending = [entry for entry in plans if entry[1] is None]
+    if pending and old_works:
+        candidates_by_sig: dict[tuple[tuple[str, int], ...], list[dict]] = {}
+        for old_id, old in old_works.items():
+            if old_id in used_old_ids:
+                continue
+            sig = _indexed_work_signature(old)
+            if sig:
+                candidates_by_sig.setdefault(sig, []).append(old)
+        for entry in pending:
+            part = entry[0]
+            sig = _scan_part_signature(part)
+            if not sig:
+                continue
+            candidates = [
+                old
+                for old in candidates_by_sig.get(sig, [])
+                if old.get("category") == part.get("category")
+                and str(old.get("id") or "") not in used_old_ids
+                and str(old.get("id") or "") not in natural_ids
+            ]
+            if len(candidates) != 1:
+                continue
+            old = candidates[0]
+            old_id = str(old.get("id") or "")
+            used_old_ids.add(old_id)
+            # 文件夹改名后沿用旧作品 id：元数据绑定、观看历史、播放进度都还能接上
+            part["id"] = old_id
+            if part.get("series_id"):
+                part["series_id"] = str(old.get("series_id") or old_id)
+            entry[1] = old
+
+    for part, old_work in plans:
+        works.append(_build_work(part, old_work))
 
     cat_order = {CATEGORY_TV: 0, CATEGORY_MOVIE: 1}
     works.sort(

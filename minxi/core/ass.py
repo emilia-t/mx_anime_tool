@@ -114,10 +114,10 @@ class AssFile:
                 self.styles.append(StyleLine(name=name, raw=line.rstrip(), values=values))
                 continue
 
-            if section == "events":
-                kind, _, payload = stripped.partition(":")
+            if section == "events" or self.events_format:
+                kind, sep, payload = stripped.partition(":")
                 kind = kind.strip().lower()
-                if kind in EVENT_KINDS:
+                if sep and kind in EVENT_KINDS:
                     values = _split_fields(payload.strip(), self.events_format)
                     self.events.append(
                         Event(kind=kind, values=values, order=len(self.events))

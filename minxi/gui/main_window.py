@@ -16,7 +16,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -35,6 +35,7 @@ from .. import __version__, app
 from ..cli.main import run as run_command
 from ..core import config as config_mod
 from ..core import library as library_mod
+from ..core import watch as watch_mod
 from . import theme
 from .ainame_view import AiRenameView
 from .anime_view import AnimeView
@@ -48,6 +49,7 @@ from .rename_view import RenameView
 from .settings_view import SettingsView
 from .split_view import SplitView
 from .subcheck_view import SubcheckView
+from .subextract_view import SubextractView
 from .subsearch_dialog import open_dialog
 from .widgets import GripSplitter, IconRail, RunPanel, TopBar
 
@@ -57,10 +59,11 @@ TOOL_CRUMBS: dict[str, tuple[str, str]] = {
     "ainame": ("02", "文件批量重命名AI"),
     "split": ("03", "多语言字幕批量拆分"),
     "subcheck": ("04", "MKV剧集字幕检查"),
-    "cleanup": ("05", "文件批量删除"),
-    "anime": ("06", "动漫番剧搜索下载"),
-    "library": ("07", "动漫管理"),
-    "warehouse": ("08", "动漫仓库"),
+    "subextract": ("05", "MKV内嵌字幕提取"),
+    "cleanup": ("06", "文件批量删除"),
+    "anime": ("07", "动漫番剧搜索下载"),
+    "library": ("08", "动漫管理"),
+    "warehouse": ("09", "动漫仓库"),
     "settings": ("", "设置"),
 }
 
@@ -70,6 +73,8 @@ class MainWindow(QMainWindow):
     DOCK_MIN = 300
     DOCK_MAX = 680
     CONTENT_MIN = 560
+    # 自动保存播放进度的间隔（毫秒）
+    WATCH_AUTOSAVE_MS = 6000
     # 100% 时「工作区 + 终端坞」的默认逻辑宽度（与 1440 窗口一致）；放大后舞台保持这个宽度，
     # 不再压缩布局，而是由外层滚动条承接超出窗口的部分。
     DESIGN_BODY_W = 1440 - IconRail.WIDTH
@@ -79,6 +84,19 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.cfg = config_mod.Config.load()
+        # 观看历史与播放进度（界面各页面共用同一个内存实例，落盘做节流）
+        self.watch = watch_mod.WatchStore(
+            save_history=bool(getattr(self.cfg, "player_save_history", True)),
+            history_limit=watch_mod.normalize_history_limit(
+                getattr(self.cfg, "player_history_limit", watch_mod.HISTORY_LIMIT)
+            ),
+        )
+        # 每 6 秒自动保存所有正在播放的视频进度（暂停 / 关闭视频 / 退出时另立即保存）
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setSingleShot(False)
+        self._watch_timer.setInterval(self.WATCH_AUTOSAVE_MS)
+        self._watch_timer.timeout.connect(self._autosave_playback)
+        self._watch_timer.start()
         # 本次启动实际生效的界面缩放（设置页里改完要重启才会变，所以和配置分开记）
         self._active_scale = config_mod.normalize_ui_scale(
             getattr(self.cfg, "ui_scale", config_mod.UI_SCALE_DEFAULT)
@@ -100,17 +118,24 @@ class MainWindow(QMainWindow):
         self.ainame_view.settings_requested.connect(self._open_settings)
         self.split_view = SplitView(self.console, self.cfg, self)
         self.subcheck_view = SubcheckView(self.console, self.cfg, self)
+        self.subextract_view = SubextractView(self.console, self.cfg, self)
         self.cleanup_view = CleanupView(self.console, self.cfg, self)
         self.anime_view = AnimeView(self.console, self.cfg, self)
         self.anime_view.settings_requested.connect(self._open_settings)
-        self.library_view = LibraryView(self.console, self.cfg, self)
+        self.library_view = LibraryView(self.console, self.cfg, self, watch=self.watch)
         self.library_view.settings_requested.connect(self._open_settings)
         # 离屏/正常运行都保持绝对路径；下面各页面要用文件路径做比较
-        self.warehouse_view = WarehouseView(self.console, self.cfg, self)
+        self.warehouse_view = WarehouseView(self.console, self.cfg, self, watch=self.watch)
         self.warehouse_view.open_in_library.connect(self._open_library_work)
+        self.warehouse_view.history_activated.connect(self._resume_history_entry)
         self.settings_view = SettingsView(
-            self.cfg, self.console, self, active_scale=self._active_scale
+            self.cfg,
+            self.console,
+            self,
+            active_scale=self._active_scale,
+            watch=self.watch,
         )
+        self.settings_view.watch_changed.connect(self._on_watch_settings_changed)
 
         # 顶部播放标签页：每个播放页都是一个独立的 PlayerView（可多开、常驻运行）
         self._players: dict[str, PlayerView] = {}
@@ -126,6 +151,7 @@ class MainWindow(QMainWindow):
             self.ainame_view,
             self.split_view,
             self.subcheck_view,
+            self.subextract_view,
             self.cleanup_view,
             self.anime_view,
             self.library_view,
@@ -137,6 +163,7 @@ class MainWindow(QMainWindow):
             "ainame": self.ainame_view,
             "split": self.split_view,
             "subcheck": self.subcheck_view,
+            "subextract": self.subextract_view,
             "cleanup": self.cleanup_view,
             "anime": self.anime_view,
             "library": self.library_view,
@@ -186,13 +213,14 @@ class MainWindow(QMainWindow):
         dock_layout.addWidget(self.dock_split, 1)
 
         # 动漫仓库的作品详情抽屉：与终端坞同尺寸覆盖其上，选中卡片时从右滑入
-        self.detail_panel = WorkDetailPanel(self.dock)
+        self.detail_panel = WorkDetailPanel(self.dock, watch=self.watch)
         self.warehouse_view.work_selected.connect(self._on_warehouse_work_selected)
         self.warehouse_view.metadata_changed.connect(self._on_warehouse_metadata_changed)
         self.detail_panel.open_dir_requested.connect(self.warehouse_view.open_path)
         self.detail_panel.edit_meta_requested.connect(self.warehouse_view.edit_metadata)
         self.detail_panel.open_in_library_requested.connect(self._open_library_work)
         self.detail_panel.play_requested.connect(self._play_warehouse_work)
+        self.detail_panel.play_video_requested.connect(self._play_warehouse_video)
         self.detail_panel.search_sub_requested.connect(self._search_warehouse_subtitles)
         self.detail_panel.season_requested.connect(self._switch_warehouse_season)
 
@@ -456,16 +484,137 @@ class MainWindow(QMainWindow):
         self._on_tool("library")
         self.library_view.focus_work(work_id)
 
+    def _resume_last_episode_enabled(self) -> bool:
+        """播放器设置「自动跳转至上次播放集数」：关闭后立即播放总从第 1 集开始。"""
+        return bool(getattr(self.cfg, "player_resume_episode", True))
+
+    def _playback_target_for(
+        self,
+        work: dict,
+        preferred: Path | None,
+        episode_label: str = "",
+        *,
+        allow_first: bool = True,
+    ) -> Path | None:
+        """定位作品里要播放的视频：先认上次路径，文件改名 / 移动后按集号标签找当前文件。"""
+        if preferred is not None and str(preferred) not in ("", "."):
+            try:
+                if preferred.is_file():
+                    return preferred
+            except OSError:
+                pass
+        episodes = library_mod.work_episodes(work)
+        label = str(episode_label or "").strip()
+        if label:
+            for item in episodes:
+                if str(item.get("label") or "").strip() == label:
+                    candidate = Path(str(item.get("path") or ""))
+                    try:
+                        if candidate.is_file():
+                            return candidate
+                    except OSError:
+                        pass
+        if allow_first:
+            for item in episodes:
+                candidate = Path(str(item.get("path") or ""))
+                try:
+                    if candidate.is_file():
+                        return candidate
+                except OSError:
+                    pass
+            return library_mod.play_target(work)
+        return None
+
     def _play_warehouse_work(self, work_id: str) -> None:
-        """详情页「立即播放」：新建一个播放标签页并打开这部作品的正片。"""
+        """详情页「立即播放」：开启时续播上次那一集，关闭时总从正片第 1 集开始。"""
         work = self.warehouse_view.work(work_id)
         if work is None:
-            self.console.write("播放失败：作品不在当前索引里。", "warn")
+            self.console.write(
+                "播放失败：作品不在当前索引里；请到「动漫管理」重新构建索引（构建本地 / AI）。",
+                "warn",
+            )
             return
-        target = library_mod.play_target(work)
+        target: Path | None = None
+        last = self.watch.work_last(work_id) if self._resume_last_episode_enabled() else None
+        if last:
+            last_path = Path(str(last.get("path") or ""))
+            allowed = {
+                os.path.normcase(str(p))
+                for p in library_mod.work_video_paths(work, existing_only=True)
+            }
+            try:
+                if str(last_path) and os.path.normcase(str(last_path)) in allowed and last_path.is_file():
+                    target = last_path
+            except OSError:
+                target = None
+            if target is None:
+                # 视频被改名 / 移动进子目录：按上次集号在当前作品里重新定位对应文件
+                target = self._playback_target_for(
+                    work,
+                    None,
+                    str(last.get("episode_label") or ""),
+                    allow_first=False,
+                )
         if target is None:
-            self.console.write("这部作品下没有可播放的视频文件。", "warn")
+            target = library_mod.play_target(work)
+        if target is None:
+            self.console.write(
+                "这部作品下没有可播放的视频文件；如果文件刚被移动、改名或删除，"
+                "请到「动漫管理」重新构建索引（构建本地 / AI）。",
+                "warn",
+            )
             return
+        self._open_playback_tab(work, target)
+
+    def _play_warehouse_video(self, work_id: str, path: str) -> None:
+        """详情页双击某个视频文件：直接用内置播放器打开该视频（新建播放标签）。"""
+        work = self.warehouse_view.work(work_id)
+        if work is None:
+            self.console.write(
+                "播放失败：作品不在当前索引里；请到「动漫管理」重新构建索引（构建本地 / AI）。",
+                "warn",
+            )
+            return
+        target = Path(str(path or ""))
+        try:
+            exists = bool(str(path or "").strip()) and target.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            self.console.write(
+                f"播放失败：视频文件不存在：{target}；如果文件刚被移动、改名或删除，"
+                "请到「动漫管理」重新构建索引（构建本地 / AI）。",
+                "warn",
+            )
+            return
+        self._open_playback_tab(work, target)
+
+    def _resume_history_entry(self, work_id: str, path: str) -> None:
+        """点击动漫仓库「观看历史」条目：打开对应作品并继续播放该集。
+
+        文件改名 / 移动后旧路径会失效：若作品仍在索引里，按记录的上次集号重新定位
+        当前文件，不让历史卡片因为路径变化就完全播不了。
+        """
+        work = self.warehouse_view.work(work_id)
+        if work is None:
+            self.console.write(
+                "观看历史里的作品已不在当前索引中，无法继续播放；"
+                "请到「动漫管理」重新构建索引（构建本地 / AI）。",
+                "warn",
+            )
+            return
+        last = self.watch.work_last(work_id) or {}
+        target = self._playback_target_for(
+            work, Path(str(path or "")), str(last.get("episode_label") or "")
+        )
+        if target is None:
+            self.console.write(
+                f"观看历史里的视频文件不存在：{path}；如果文件刚被移动、改名或删除，"
+                "请到「动漫管理」重新构建索引（构建本地 / AI）。",
+                "warn",
+            )
+            return
+        self.warehouse_view.select_work(work_id)
         self._open_playback_tab(work, target)
 
     # ------------------------------------------------------------------ 播放标签页
@@ -476,16 +625,28 @@ class MainWindow(QMainWindow):
             self._exit_player_fullscreen()
         work_title = display_title(work) or target.stem
         episodes = library_mod.work_episodes(work)
+        for item in episodes:
+            item["resume_ms"] = self.watch.video_position(str(item.get("path") or ""))
         target_key = os.path.normcase(str(target))
         if not any(
             os.path.normcase(str(item.get("path") or "")) == target_key
             for item in episodes
         ):
             episodes.insert(
-                0, {"path": str(target), "label": "正片", "name": target.name}
+                0,
+                {
+                    "path": str(target),
+                    "label": "正片",
+                    "name": target.name,
+                    "resume_ms": self.watch.video_position(target),
+                },
             )
         if not episodes:
-            self.console.write("这部作品下没有可播放的视频文件。", "warn")
+            self.console.write(
+                "这部作品下没有可播放的视频文件；如果文件刚被移动、改名或删除，"
+                "请到「动漫管理」重新构建索引（构建本地 / AI）。",
+                "warn",
+            )
             return
 
         self._player_seq += 1
@@ -501,6 +662,12 @@ class MainWindow(QMainWindow):
         )
         view.fullscreen_requested.connect(
             lambda on, pid=player_id: self._on_player_fullscreen_requested(pid, on)
+        )
+        view.progress_changed.connect(self._on_player_progress)
+        view.video_changed.connect(
+            lambda path, label, pid=player_id: self._on_player_video_changed(
+                pid, path, label
+            )
         )
 
         start_item = next(
@@ -524,7 +691,9 @@ class MainWindow(QMainWindow):
             state="loading",
         )
         self._activate_player(player_id)
-        if not view.open_playlist(work_title, episodes, target):
+        if not view.open_playlist(
+            work_title, episodes, target, work_id=str(work.get("id") or "")
+        ):
             self.console.write("播放失败：无法打开视频。", "error")
 
     def _activate_player(self, player_id: str) -> None:
@@ -549,9 +718,12 @@ class MainWindow(QMainWindow):
     def _close_player_tab(
         self, player_id: str, *, return_to_tool: bool = True, fallback_id: str = ""
     ) -> None:
-        view = self._players.pop(player_id, None)
+        view = self._players.get(player_id)
         if view is None:
             return
+        # 关闭视频前先快照当前进度并立即落盘
+        self._snapshot_view(view)
+        self._players.pop(player_id, None)
         ids_before = self.topbar.tabs.tab_ids()
         try:
             index = ids_before.index(player_id)
@@ -567,6 +739,8 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 - 关页时别被播放器卡住
             pass
         view.deleteLater()
+        self._flush_watch()
+        self._refresh_watch_views()
         remaining = self.topbar.tabs.tab_ids()
         if was_active:
             target = ""
@@ -596,6 +770,93 @@ class MainWindow(QMainWindow):
 
     def _on_player_state_changed(self, player_id: str, state: str) -> None:
         self.topbar.tabs.update_tab(player_id, state=state)
+        if state in ("paused", "stopped", "ended", "error"):
+            # 暂停 / 停止 / 播完 / 出错：立即快照并保存这个播放页的进度
+            self._snapshot_view(self._players.get(player_id))
+            self._flush_watch()
+            self._refresh_watch_views()
+
+    # ------------------------------------------------------------------ 观看记录 / 播放进度
+
+    def _on_player_progress(self, path: str, position_ms: int, duration_ms: int) -> None:
+        """播放中的进度只更新内存；落盘由暂停 / 关闭 / 退出 / 每 6 秒自动保存触发。"""
+        self.watch.update_progress(path, position_ms, duration_ms)
+
+    def _on_player_video_changed(self, player_id: str, path: str, label: str) -> None:
+        view = self._players.get(player_id)
+        if view is None:
+            return
+        work_id = str(getattr(view, "_work_id", "") or "")
+        if not work_id:
+            return
+        title = str(getattr(view, "_work_title", "") or "").strip() or Path(path).stem
+        self.watch.record_episode(work_id, title, path, label)
+        self._flush_watch()
+        self._refresh_watch_views()
+
+    def _snapshot_view(self, view) -> None:
+        """把某个播放页当前的实时位置写入观看记录内存（不落盘）。"""
+        if view is None:
+            return
+        try:
+            snapshot = view.current_progress()
+        except Exception:  # noqa: BLE001 - 关窗时别被单个播放页卡住
+            snapshot = None
+        if snapshot is None:
+            return
+        path, position_ms, duration_ms = snapshot
+        self.watch.update_progress(path, position_ms, duration_ms)
+
+    def _snapshot_playing_players(self) -> None:
+        """只快照正在播放的播放页（暂停页在暂停时已保存，避免旧位置覆盖新位置）。"""
+        for view in list(self._players.values()):
+            if getattr(view, "_play_state", "") == "playing":
+                self._snapshot_view(view)
+
+    def _snapshot_all_players(self) -> None:
+        """关闭软件前快照所有播放页：先暂停页、后播放页，同一视频以正在播放的为准。"""
+        views = list(self._players.values())
+        views.sort(
+            key=lambda v: 1 if getattr(v, "_play_state", "") == "playing" else 0
+        )
+        for view in views:
+            self._snapshot_view(view)
+
+    def _flush_watch(self, *, include_paused: bool = False) -> None:
+        """快照当前播放页并立即把观看记录写入磁盘。"""
+        if include_paused:
+            self._snapshot_all_players()
+        else:
+            self._snapshot_playing_players()
+        if self.watch.dirty:
+            self.watch.flush()
+
+    def _autosave_playback(self) -> None:
+        """每 6 秒自动保存所有正在播放的视频进度。"""
+        self._flush_watch()
+
+    def _refresh_watch_views(self) -> None:
+        stack = getattr(self, "stack", None)
+        if stack is None:
+            return
+        current = stack.currentWidget()
+        if current is self.warehouse_view:
+            self.warehouse_view.refresh_history()
+        elif current is self.library_view:
+            self.library_view.refresh_playback()
+        panel = getattr(self, "detail_panel", None)
+        if panel is not None and panel.is_showing():
+            panel.refresh_playback()
+
+    def _on_watch_settings_changed(self) -> None:
+        """设置页保存了观看历史开关 / 上限：立即刷新仓库历史条与各处进度显示。"""
+        self.warehouse_view.refresh_history()
+        refresh_library = getattr(self.library_view, "refresh_playback", None)
+        if callable(refresh_library):
+            refresh_library()
+        panel = getattr(self, "detail_panel", None)
+        if panel is not None and panel.is_showing():
+            panel.refresh_playback()
 
     def _on_player_tab_title(self, player_id: str, title: str, tooltip: str) -> None:
         self.topbar.tabs.update_tab(player_id, title=title, tooltip=tooltip)
@@ -669,11 +930,18 @@ class MainWindow(QMainWindow):
         """详情页「搜索字幕」：按 MKV剧集字幕检查 的分组与在线搜索流程补齐字幕。"""
         work = self.warehouse_view.work(work_id)
         if work is None:
-            self.console.write("搜索字幕失败：作品不在当前索引里。", "warn")
+            self.console.write(
+                "搜索字幕失败：作品不在当前索引里；请到「动漫管理」重新构建索引（构建本地 / AI）。",
+                "warn",
+            )
             return
         title, videos = library_mod.subtitle_search_scope(work)
         if not videos:
-            self.console.write("这部作品下没有可补字幕的视频文件。", "warn")
+            self.console.write(
+                "这部作品下没有可补字幕的视频文件；如果文件刚被移动、改名或删除，"
+                "请到「动漫管理」重新构建索引（构建本地 / AI）。",
+                "warn",
+            )
             return
         self.console.write(
             f"在线搜字幕：{title or '（未识别作品名）'}（{len(videos)} 个视频）", "cmd"
@@ -761,11 +1029,21 @@ class MainWindow(QMainWindow):
             self.anime_view.shutdown()
         except Exception:  # noqa: BLE001 - 退出时别因为下载线程卡住关窗
             pass
+        self._watch_timer.stop()
+        # 关闭软件前：先快照所有视频页进度（含暂停页）并落盘，再让各播放页收尾
+        self._flush_watch(include_paused=True)
         for player in list(self._players.values()):
             try:
                 player.shutdown()
             except Exception:  # noqa: BLE001 - 退出时别被播放器卡住关窗
                 pass
+        self._watch_timer.stop()
+        try:
+            # 播放页收尾时可能又发了最后一帧进度，这里只补一次写入
+            if self.watch.dirty:
+                self.watch.flush()
+        except Exception:  # noqa: BLE001 - 记进度失败不拦着退出
+            pass
         try:
             self.cfg.save()
         except OSError:

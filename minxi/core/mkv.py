@@ -11,6 +11,7 @@ MKV 的文件结构是 EBML——每个元素都以「ID + 长度」开头，只
 
 from __future__ import annotations
 
+import io
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,9 +33,14 @@ ID_CODEC_ID = 0x86
 ID_TRACK_NAME = 0x536E
 ID_LANGUAGE = 0x22B59C
 ID_LANGUAGE_IETF = 0x22B59D
+ID_CODEC_PRIVATE = 0x63A2
 ID_FLAG_DEFAULT = 0x88
 ID_FLAG_FORCED = 0x55AA
 ID_FLAG_ENABLED = 0xB9
+# 轨道加密：ContentEncodings(0x6D80) → ContentEncoding(0x6240) → ContentEncryption(0x5035)
+ID_CONTENT_ENCODINGS = 0x6D80
+ID_CONTENT_ENCODING = 0x6240
+ID_CONTENT_ENCRYPTION = 0x5035
 
 _ENTRY_TEXT_FIELDS = {
     ID_CODEC_ID, ID_TRACK_NAME, ID_LANGUAGE, ID_LANGUAGE_IETF,
@@ -42,6 +48,8 @@ _ENTRY_TEXT_FIELDS = {
 _ENTRY_UINT_FIELDS = {
     ID_TRACK_NUMBER, ID_TRACK_TYPE, ID_FLAG_DEFAULT, ID_FLAG_FORCED, ID_FLAG_ENABLED,
 }
+# CodecPrivate 上限：ASS 样式表 / 字体子集等偶尔有几 KB，给 2 MB 防损坏文件吃内存
+_MAX_CODEC_PRIVATE = 2 * 1024 * 1024
 
 TRACK_VIDEO = 1
 TRACK_AUDIO = 2
@@ -134,6 +142,10 @@ class Track:
     default: bool = False
     forced: bool = False
     enabled: bool = True
+    # 轨道带 ContentEncryption（加密字幕无法提取，工具会跳过并说明）
+    encrypted: bool = False
+    # CodecPrivate 原始字节（读取播放器内嵌字幕时要用；不参与 repr / 比较）
+    codec_private: bytes = field(default=b"", repr=False, compare=False)
 
     @property
     def is_subtitle(self) -> bool:
@@ -240,14 +252,39 @@ class MkvInfo:
                 bits.append("非默认")
             if not track.enabled:
                 bits.append("未启用")
+            if track.encrypted:
+                bits.append("已加密")
             lines.append(" ".join(bits))
         return "\n".join(lines)
+
+
+def _raw_has_encryption(blob: bytes) -> bool:
+    """在 ContentEncodings 的原始字节里递归找 ContentEncryption 元素。"""
+    stream = io.BytesIO(blob)
+    size_total = len(blob)
+    while stream.tell() < size_total:
+        header = _read_header(stream)
+        if header is None:
+            break
+        element_id, size, content = header
+        if element_id == ID_CONTENT_ENCRYPTION:
+            return True
+        if size is None:
+            break
+        if element_id in (ID_CONTENT_ENCODINGS, ID_CONTENT_ENCODING):
+            stream.seek(content)
+            if _raw_has_encryption(stream.read(size)):
+                return True
+        stream.seek(content + size)
+    return False
 
 
 def _parse_entry(f, end: int | None) -> Track:
     """读一个 TrackEntry 的直接子元素。嵌套的 Video/Audio 结构按长度跳过。"""
     texts: dict[int, str] = {}
     numbers: dict[int, int] = {}
+    private = b""
+    encrypted = False
 
     while True:
         if end is not None and f.tell() >= end:
@@ -268,6 +305,14 @@ def _parse_entry(f, end: int | None) -> Track:
             if size <= 8:
                 f.seek(content)
                 numbers[element_id] = _uint(f.read(size))
+        elif element_id == ID_CODEC_PRIVATE:
+            if 0 < size <= _MAX_CODEC_PRIVATE:
+                f.seek(content)
+                private = f.read(size)
+        elif element_id == ID_CONTENT_ENCODINGS:
+            if 0 < size <= _MAX_CODEC_PRIVATE:
+                f.seek(content)
+                encrypted = encrypted or _raw_has_encryption(f.read(size))
         f.seek(content + size)
 
     return Track(
@@ -280,6 +325,8 @@ def _parse_entry(f, end: int | None) -> Track:
         default=bool(numbers.get(ID_FLAG_DEFAULT, 1)),
         forced=bool(numbers.get(ID_FLAG_FORCED, 0)),
         enabled=bool(numbers.get(ID_FLAG_ENABLED, 1)),
+        encrypted=encrypted,
+        codec_private=private,
     )
 
 

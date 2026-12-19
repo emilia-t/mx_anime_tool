@@ -538,6 +538,13 @@ view1.volume_slider.setValue(80)
 pump(60)
 
 # 9) 暂停：中央出现大播放键；控件保持显示；进度条悬停预览与点击跳转
+# 前面的菜单/切集步骤耗时可能已超过 3 秒样片时长：播完则先从头再播起来
+if view1._play_state != "playing":
+    view1._seek_to(0)
+    view1.play_pause()
+    pump(160)
+view1.player.setPosition(200)
+pump(100)
 view1.play_pause()
 pump(180)
 check("paused state", view1._play_state == "paused", view1._play_state)

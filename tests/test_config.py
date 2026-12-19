@@ -213,11 +213,40 @@ class TestUiScale(TempAppData):
         self.assertEqual(cfg.ui_scale, 100)
         self.assertEqual(cfg.ui_mode, "dark")
         self.assertEqual(cfg.dock_width, 348)
+        self.assertTrue(cfg.player_resume_last)
+        self.assertTrue(cfg.player_resume_episode)
+        self.assertTrue(cfg.player_save_history)
+        self.assertEqual(cfg.player_history_limit, 100)
         cfg.ui_scale = 175
         cfg.save()
         data = json.loads(config_mod.config_path().read_text(encoding="utf-8"))
         self.assertEqual(data["ui_scale"], 175)
+        self.assertTrue(data["player_resume_episode"])
         self.assertEqual(config_mod.Config.load().ui_scale, 175)
+
+        # 两个续播开关都能关掉并持久化（默认都为开启）
+        cfg.player_resume_last = False
+        cfg.player_resume_episode = False
+        cfg.save()
+        saved = json.loads(config_mod.config_path().read_text(encoding="utf-8"))
+        self.assertFalse(saved["player_resume_last"])
+        self.assertFalse(saved["player_resume_episode"])
+        loaded = config_mod.Config.load()
+        self.assertFalse(loaded.player_resume_last)
+        self.assertFalse(loaded.player_resume_episode)
+
+        # 观看历史开关与最大保存数量同样可关 / 可改并持久化（默认开启、100 条）
+        self.assertTrue(data["player_save_history"])
+        self.assertEqual(data["player_history_limit"], 100)
+        cfg.player_save_history = False
+        cfg.player_history_limit = 250
+        cfg.save()
+        saved = json.loads(config_mod.config_path().read_text(encoding="utf-8"))
+        self.assertFalse(saved["player_save_history"])
+        self.assertEqual(saved["player_history_limit"], 250)
+        loaded = config_mod.Config.load()
+        self.assertFalse(loaded.player_save_history)
+        self.assertEqual(loaded.player_history_limit, 250)
 
 
 if __name__ == "__main__":

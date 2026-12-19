@@ -17,8 +17,11 @@ class Task(QObject):
     failed = Signal(str)
     progress = Signal(object)
 
-    def __init__(self, fn: Callable[[], object]) -> None:
+    def __init__(self, fn: Callable[[], object] | None = None) -> None:
         super().__init__()
+        self._fn = fn
+
+    def set_fn(self, fn: Callable[[], object]) -> None:
         self._fn = fn
 
     def start(self) -> None:
