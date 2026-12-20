@@ -240,13 +240,33 @@ class TestUiScale(TempAppData):
         self.assertEqual(data["player_history_limit"], 100)
         cfg.player_save_history = False
         cfg.player_history_limit = 250
+        cfg.player_super_resolution = "quality"
         cfg.save()
         saved = json.loads(config_mod.config_path().read_text(encoding="utf-8"))
         self.assertFalse(saved["player_save_history"])
         self.assertEqual(saved["player_history_limit"], 250)
+        self.assertEqual(saved["player_super_resolution"], "quality")
         loaded = config_mod.Config.load()
         self.assertFalse(loaded.player_save_history)
         self.assertEqual(loaded.player_history_limit, 250)
+        self.assertEqual(loaded.player_super_resolution, "quality")
+
+    def test_super_resolution_default_and_invalid_normalized(self) -> None:
+        cfg = config_mod.Config()
+        self.assertEqual(cfg.player_super_resolution, "off")
+        cfg.save()
+        data = json.loads(config_mod.config_path().read_text(encoding="utf-8"))
+        self.assertEqual(data["player_super_resolution"], "off")
+        self.assertEqual(config_mod.Config.load().player_super_resolution, "off")
+
+        # 旧配置缺字段 → 默认 off；坏值 / 中文标签载入时收敛
+        path = config_mod.config_path()
+        path.write_text('{"ui_scale": 125}', encoding="utf-8")
+        self.assertEqual(config_mod.Config.load().player_super_resolution, "off")
+        path.write_text('{"player_super_resolution": "效率"}', encoding="utf-8")
+        self.assertEqual(config_mod.Config.load().player_super_resolution, "efficiency")
+        path.write_text('{"player_super_resolution": "8k"}', encoding="utf-8")
+        self.assertEqual(config_mod.Config.load().player_super_resolution, "off")
 
 
 if __name__ == "__main__":

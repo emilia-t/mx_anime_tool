@@ -32,6 +32,7 @@ from ..core import btclient
 from ..core import config as config_mod
 from ..core import library as library_mod
 from ..core import llm, logfile
+from ..core import superres
 from ..core import watch as watch_mod
 from . import theme
 from .console import ConsoleWidget
@@ -71,6 +72,8 @@ def _rule(parent: QWidget) -> QFrame:
 class SettingsView(QWidget):
     # 播放器设置里的观看历史开关 / 上限改动已生效（主窗口据此刷新观看历史条与进度显示）
     watch_changed = Signal()
+    # 播放器设置（超分辨率等）已保存：主窗口让已打开的播放页立即应用
+    player_changed = Signal()
 
     def __init__(
         self,
@@ -430,6 +433,26 @@ class SettingsView(QWidget):
         player_options.addLayout(history_row)
 
         self.player_save_history.toggled.connect(self._sync_history_limit_enabled)
+
+        self.player_super_resolution = NoWheelComboBox(body)
+        for mode_value, mode_text in superres.MODES:
+            self.player_super_resolution.addItem(mode_text, mode_value)
+        self.player_super_resolution.setMaximumWidth(110)
+        self.player_super_resolution.setToolTip(
+            "内置播放器的 GPU 超分辨率（参考 PiliPlus 的 Anime4K 着色器链思路）：\n"
+            "禁用：直接显示原始画面；\n"
+            "效率：高光钳制去光环 → Catmull-Rom 双三次超采样 → 轻度边缘修复；\n"
+            "画质：高光钳制去光环 → Lanczos3 超采样 → 双尺度边缘自适应修复（GPU 占用更高）。\n"
+            "没有 OpenGL 时自动退回 CPU 高质量缩放。"
+        )
+        sr_row = QHBoxLayout()
+        sr_row.setContentsMargins(0, 0, 0, 0)
+        sr_row.setSpacing(8)
+        sr_row.addWidget(QLabel("超分辨率", body), 0)
+        sr_row.addWidget(self.player_super_resolution, 0)
+        sr_row.addStretch(1)
+        player_options.addLayout(sr_row)
+
         layout.addLayout(player_options)
         layout.addWidget(
             _hint(
@@ -438,7 +461,11 @@ class SettingsView(QWidget):
                 "· 自动跳转至上次播放集数：点「立即播放」时打开上次观看的那一集；"
                 "取消后每次都从第 1 集开始播放。\n"
                 "· 保存历史播放记录：是否记录「动漫仓库」顶部的观看历史条；关闭后不再新增 / 更新历史，"
-                "播放进度与续播照常记录。「最大保存数量」控制历史条最多保留多少部作品。",
+                "播放进度与续播照常记录。「最大保存数量」控制历史条最多保留多少部作品。\n"
+                "· 超分辨率：GPU 着色器实时放大并修复动画线条（高光钳制 → 超采样放大 → "
+                "边缘修复锐化，类似 PiliPlus 的 Anime4K 着色器链）。「效率」较轻量，「画质」"
+                "超采样与双尺度修复更强；输出窗口不大于源视频时只做高质量重采样与修复，不强行放大。"
+                "播放页底部工具栏的「超分」按钮也可随时切换，立即生效。",
                 body,
             )
         )
@@ -672,6 +699,12 @@ class SettingsView(QWidget):
             getattr(cfg, "player_history_limit", watch_mod.HISTORY_LIMIT)
         ):
             return True
+        if superres.normalize_mode(self.player_super_resolution.currentData()) != (
+            superres.normalize_mode(
+                getattr(cfg, "player_super_resolution", superres.DEFAULT_MODE)
+            )
+        ):
+            return True
         if self.cfg_edit.text().strip() != str(config_mod.config_path()):
             return True
         if self._selected_scale() != config_mod.normalize_ui_scale(cfg.ui_scale):
@@ -709,6 +742,11 @@ class SettingsView(QWidget):
                 getattr(self.cfg, "player_history_limit", watch_mod.HISTORY_LIMIT)
             )
         )
+        sr_mode = superres.normalize_mode(
+            getattr(self.cfg, "player_super_resolution", superres.DEFAULT_MODE)
+        )
+        sr_index = self.player_super_resolution.findData(sr_mode)
+        self.player_super_resolution.setCurrentIndex(max(0, sr_index))
         self._sync_history_limit_enabled(self.player_save_history.isChecked())
         self._refresh_path_note()
 
@@ -1161,6 +1199,10 @@ class SettingsView(QWidget):
             self.player_history_limit.value()
         )
 
+        self.cfg.player_super_resolution = superres.normalize_mode(
+            self.player_super_resolution.currentData()
+        )
+
         if moving:
             ok, message, old_path = config_mod.relocate(target, self.cfg)
             if not ok:
@@ -1194,6 +1236,8 @@ class SettingsView(QWidget):
         logfile.set_dir(log_value)
         # 观看历史开关 / 上限立即生效：裁剪超出部分、落盘并刷新界面
         self._apply_watch_settings()
+        # 超分辨率等播放器设置立即应用到已打开的播放页
+        self.player_changed.emit()
         self._refresh_path_note()
         self.reload()
 

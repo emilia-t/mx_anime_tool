@@ -110,6 +110,8 @@ class Config:
     player_save_history: bool = True
     # 观看历史最多保留条数（默认 100，可在播放器设置里调整；范围 1~9999 由 watch 模块收敛）
     player_history_limit: int = 100
+    # 播放器超分辨率：off / efficiency / quality（禁用 / 效率 / 画质，由 superres 模块规范化）
+    player_super_resolution: str = "off"
     video_exts: list[str] = field(
         default_factory=lambda: [".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".mov"]
     )
@@ -180,8 +182,13 @@ class Config:
 
         # 日志目录随配置一起生效，CLI 与界面都不必各自记着设置它
         from . import logfile
+        from . import superres
 
         logfile.set_dir(cfg.log_dir)
+        # 坏值 / 旧值统一收敛成 off / efficiency / quality
+        cfg.player_super_resolution = superres.normalize_mode(
+            cfg.player_super_resolution
+        )
         return cfg
 
     def save(self) -> None:

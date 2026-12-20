@@ -136,6 +136,7 @@ class MainWindow(QMainWindow):
             watch=self.watch,
         )
         self.settings_view.watch_changed.connect(self._on_watch_settings_changed)
+        self.settings_view.player_changed.connect(self._on_player_settings_changed)
 
         # 顶部播放标签页：每个播放页都是一个独立的 PlayerView（可多开、常驻运行）
         self._players: dict[str, PlayerView] = {}
@@ -857,6 +858,11 @@ class MainWindow(QMainWindow):
         panel = getattr(self, "detail_panel", None)
         if panel is not None and panel.is_showing():
             panel.refresh_playback()
+
+    def _on_player_settings_changed(self) -> None:
+        """设置页保存了超分辨率等播放器设置：让所有已打开的播放页立即应用。"""
+        for view in self._players.values():
+            view.apply_config()
 
     def _on_player_tab_title(self, player_id: str, title: str, tooltip: str) -> None:
         self.topbar.tabs.update_tab(player_id, title=title, tooltip=tooltip)

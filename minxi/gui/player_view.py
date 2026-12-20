@@ -65,17 +65,20 @@ from PySide6.QtWidgets import (
 
 from ..core import config as config_mod
 from ..core import player as player_mod
+from ..core import superres
 from . import theme
 from .console import ConsoleWidget
+from .superres_render import SuperResolutionSurface
 
 try:  # 播放器是可选的 QtMultimedia 模块，缺了也要能打开主界面
-    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
     from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 
     _MULTIMEDIA_ERROR = ""
 except Exception as exc:  # noqa: BLE001 - 缺模块或 DLL 缺失都走降级页
     QAudioOutput = None  # type: ignore[assignment]
     QMediaPlayer = None  # type: ignore[assignment]
+    QVideoSink = None  # type: ignore[assignment]
     QGraphicsVideoItem = None  # type: ignore[assignment]
     _MULTIMEDIA_ERROR = f"{type(exc).__name__}: {exc}"
 
@@ -342,11 +345,12 @@ class SubtitleOverlay(QWidget):
 
 
 class VideoCanvas(QGraphicsView):
-    """视频画布：黑底 + QGraphicsVideoItem 等比居中 + 字幕覆盖层。"""
+    """视频画布：黑底 + 视频画面（QGraphicsVideoItem 或超分输出层）+ 字幕覆盖层。"""
 
     native_size_changed = Signal(int, int)
     double_clicked = Signal()
     clicked = Signal()
+    sr_notice = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -378,7 +382,18 @@ class VideoCanvas(QGraphicsView):
 
         self.overlay = SubtitleOverlay(self.viewport())
         self.overlay.setGeometry(self.viewport().rect())
+        # 超分辨率输出层（放在字幕层与 HUD 下方，仅在启用超分时显示）
+        self.sr_surface: SuperResolutionSurface | None = None
+        try:
+            self.sr_surface = SuperResolutionSurface(self.viewport())
+            self.sr_surface.backend_changed.connect(self.sr_notice.emit)
+            self.sr_surface.hide()
+            self.sr_surface.lower()
+        except Exception:  # noqa: BLE001 - 环境不支持 OpenGL 时不影响普通播放
+            self.sr_surface = None
+        self._sr_active = False
         self._has_video = False
+        self._last_native_size = (0, 0)
         self._fill_canvas = True
         self._fit()
 
@@ -392,12 +407,52 @@ class VideoCanvas(QGraphicsView):
     def _on_native_size(self, size: QSizeF) -> None:
         if size.width() <= 0 or size.height() <= 0:
             return
+        self.set_native_size(int(size.width()), int(size.height()), force=True)
+
+    def set_native_size(self, width: int, height: int, *, force: bool = False) -> None:
+        """设置视频原生尺寸：同步场景 / 视频项 / 适配画布，必要时通知上层。"""
+        if width <= 0 or height <= 0:
+            return
+        size = QSizeF(width, height)
         if self.video_item is not None:
             self.video_item.setSize(size)
             self.video_item.setPos(0, 0)
-        self.scene.setSceneRect(0, 0, size.width(), size.height())
+        self.scene.setSceneRect(0.0, 0.0, float(width), float(height))
         self._fit()
-        self.native_size_changed.emit(int(size.width()), int(size.height()))
+        if force or (width, height) != self._last_native_size:
+            self._last_native_size = (width, height)
+            self.native_size_changed.emit(width, height)
+
+    def set_sr_mode(self, mode: str) -> None:
+        if self.sr_surface is not None:
+            self.sr_surface.set_mode(mode)
+            self.sr_surface.update()
+
+    def set_sr_active(self, active: bool) -> None:
+        """切换普通视频项 / 超分辨率输出层；保持字幕与 HUD 覆盖在最上方。"""
+        active = bool(active) and self.sr_surface is not None
+        self._sr_active = active
+        if self.sr_surface is None:
+            return
+        if active:
+            if self.video_item is not None:
+                self.video_item.setVisible(False)
+            self._fit()
+            self.sr_surface.setGeometry(self._overlay_video_rect())
+            self.sr_surface.show()
+            self.sr_surface.activate_backend()
+            self.sr_surface.lower()
+        else:
+            self.sr_surface.hide()
+            self.sr_surface.clear()
+            if self.video_item is not None:
+                self.video_item.setVisible(self._has_video)
+            self._fit()
+            self.sr_surface.lower()
+        self._sync_overlay()
+
+    def is_sr_active(self) -> bool:
+        return bool(self._sr_active)
 
     def set_fill_canvas(self, fill: bool) -> None:
         """窗口模式铺满画布（裁掉取整误差的 <1px），全屏时完整显示不裁切。"""
@@ -425,9 +480,24 @@ class VideoCanvas(QGraphicsView):
         self.centerOn(rect.center())
         self._sync_overlay()
 
+    def _overlay_video_rect(self):
+        viewport = self.viewport().rect()
+        if self.video_item is not None and self._has_video:
+            mapped = self.mapFromScene(
+                self.video_item.sceneBoundingRect()
+            ).boundingRect()
+            clipped = mapped.intersected(viewport)
+            if not clipped.isEmpty():
+                return clipped
+        return viewport
+
     def _sync_overlay(self) -> None:
         viewport = self.viewport().rect()
         self.overlay.setGeometry(viewport)
+        if self.sr_surface is not None:
+            self.sr_surface.setGeometry(self._overlay_video_rect())
+            if self._sr_active:
+                self.sr_surface.lower()
         if self.video_item is not None and self._has_video:
             mapped = self.mapFromScene(self.video_item.sceneBoundingRect()).boundingRect()
             self.overlay.set_video_rect(QRectF(mapped.intersected(viewport)))
@@ -439,21 +509,29 @@ class VideoCanvas(QGraphicsView):
         self._fit()
 
     def prepare_video(self) -> None:
-        """开始加载视频：收起占位提示，露出视频项。"""
+        """开始加载视频：收起占位提示，露出视频画面（或超分辨率输出层）。"""
         self._has_video = True
+        self._last_native_size = (0, 0)
         if self.video_item is not None:
-            self.video_item.setVisible(True)
+            self.video_item.setVisible(not self._sr_active)
         self.overlay.set_placeholder(False)
         self.overlay.set_text("")
         self.scene.setSceneRect(0, 0, 1280, 720)
         if self.video_item is not None:
             self.video_item.setSize(QSizeF(1280, 720))
+        if self.sr_surface is not None and self._sr_active:
+            self.sr_surface.clear()
+            self.sr_surface.show()
+            self.sr_surface.lower()
         self._fit()
 
     def show_placeholder(self) -> None:
         self._has_video = False
         if self.video_item is not None:
             self.video_item.setVisible(False)
+        if self.sr_surface is not None:
+            self.sr_surface.hide()
+            self.sr_surface.clear()
         self.overlay.set_placeholder(True)
         self.overlay.set_text("")
         self._sync_overlay()
@@ -1224,6 +1302,15 @@ class PlayerView(QWidget):
         self._speed = 1.0
         self._hud_visible = False
         self._popup_kind = ""
+        # 超分辨率：模式（off / efficiency / quality）与实际是否走 QVideoSink 输出
+        self._sr_mode = superres.normalize_mode(
+            getattr(cfg, "player_super_resolution", superres.DEFAULT_MODE)
+        )
+        self._sr_active = False
+        self._use_sink = False
+        self._video_sink = None
+        self._sr_frames_received = 0
+        self._sr_last_size = (0, 0)
 
         self._build_ui()
         self._apply_style()
@@ -1258,6 +1345,9 @@ class PlayerView(QWidget):
             self.player.errorOccurred.connect(self._on_error)
             self.player.metaDataChanged.connect(self._on_metadata_changed)
             self.player.setPlaybackRate(self._speed)
+            if QVideoSink is not None and self.video.sr_surface is not None:
+                self._video_sink = QVideoSink(self)
+                self._video_sink.videoFrameChanged.connect(self._on_video_frame)
         else:
             self.video.show_placeholder()
             self.video.overlay.set_placeholder(
@@ -1267,6 +1357,7 @@ class PlayerView(QWidget):
             )
             self._set_controls_enabled(False)
             self.info_label.setText("QtMultimedia 不可用")
+        self._apply_sr_pipeline()
         self._set_hud_visible(True, force=True)
         self._refresh_play_button()
         self._sync_episode_controls()
@@ -1285,6 +1376,7 @@ class PlayerView(QWidget):
         self.video.native_size_changed.connect(self._on_video_size_changed)
         self.video.double_clicked.connect(self._toggle_fullscreen)
         self.video.clicked.connect(self._on_video_clicked)
+        self.video.sr_notice.connect(self._on_sr_notice)
         self._root_layout.addWidget(
             self.video, 1, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
         )
@@ -1424,6 +1516,14 @@ class PlayerView(QWidget):
         self.speed_btn.setToolTip("播放倍速")
         self.speed_btn.clicked.connect(self._toggle_speed_menu)
 
+        self.sr_btn = QPushButton("超分", self.bottom_hud)
+        self.sr_btn.setObjectName("playerHudTextBtn")
+        self.sr_btn.setFixedSize(68, 30)
+        self.sr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sr_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.sr_btn.setToolTip("超分辨率：禁用（点击切换 禁用 / 效率 / 画质）")
+        self.sr_btn.clicked.connect(self._toggle_sr_menu)
+
         self.mute_btn = self._hud_button(
             self.bottom_hud, size=30, icon_kind="volume"
         )
@@ -1450,6 +1550,7 @@ class PlayerView(QWidget):
 
         row.addWidget(self.episode_btn, 0)
         row.addWidget(self.subtitle_btn, 0)
+        row.addWidget(self.sr_btn, 0)
         row.addWidget(self.speed_btn, 0)
         row.addSpacing(4)
         row.addWidget(self.mute_btn, 0)
@@ -1485,6 +1586,10 @@ class PlayerView(QWidget):
         self.speed_menu = HudMenu(viewport, width=98)
         self.speed_menu.chosen.connect(self._on_speed_menu_chosen)
         self.speed_menu.hide()
+
+        self.sr_menu = HudMenu(viewport, width=118)
+        self.sr_menu.chosen.connect(self._on_sr_menu_chosen)
+        self.sr_menu.hide()
 
         # ---------------- 鼠标活动监测（自动隐藏 HUD） ----------------
         watch: list[QWidget] = [
@@ -1784,6 +1889,7 @@ QLabel#playerMenuHint {{
             self.seek_slider,
             self.speed_btn,
             self.subtitle_btn,
+            self.sr_btn,
             self.episode_btn,
             self.mute_btn,
             self.volume_slider,
@@ -1963,7 +2069,10 @@ QLabel#playerMenuHint {{
             self._layout_hud()
 
     def _raise_hud(self) -> None:
-        self.video.overlay.lower()
+        # 层级：超分画面（最底）→ 字幕覆盖层 → HUD / 弹层（最顶）
+        if self.video.sr_surface is not None:
+            self.video.sr_surface.lower()
+        self.video.overlay.raise_()
         for widget in (
             self.top_hud,
             self.bottom_hud,
@@ -1971,6 +2080,7 @@ QLabel#playerMenuHint {{
             self.episode_panel,
             self.sub_menu,
             self.speed_menu,
+            self.sr_menu,
         ):
             widget.raise_()
 
@@ -2061,10 +2171,12 @@ QLabel#playerMenuHint {{
             panel.move(x, y)
             panel.ensure_current_visible()
             return
-        menu = self.sub_menu if self._popup_kind == "subtitle" else self.speed_menu
-        anchor = (
-            self.subtitle_btn if self._popup_kind == "subtitle" else self.speed_btn
-        )
+        if self._popup_kind == "subtitle":
+            menu, anchor = self.sub_menu, self.subtitle_btn
+        elif self._popup_kind == "speed":
+            menu, anchor = self.speed_menu, self.speed_btn
+        else:
+            menu, anchor = self.sr_menu, self.sr_btn
         menu.adjustSize()
         menu_w, menu_h = menu.width(), menu.height()
         base = anchor.mapTo(viewport, QPoint(anchor.width(), 0))
@@ -2081,6 +2193,7 @@ QLabel#playerMenuHint {{
         self.episode_panel.hide()
         self.sub_menu.hide()
         self.speed_menu.hide()
+        self.sr_menu.hide()
         if had:
             self._restart_hud_timer()
 
@@ -2151,6 +2264,143 @@ QLabel#playerMenuHint {{
         if 0 <= index < len(SPEEDS):
             self.set_speed(SPEEDS[index][1])
         self._close_popups()
+
+    # ------------------------------------------------------------------ 超分辨率
+
+    def _toggle_sr_menu(self) -> None:
+        if self._popup_kind == "sr":
+            self._close_popups()
+            return
+        self._close_popups()
+        self._popup_kind = "sr"
+        self._prepare_popup("sr")
+        labels = [label for _mode, label in superres.MODES]
+        current = superres.mode_index(self._sr_mode)
+        hint = ""
+        if self._video_sink is None or self.video.sr_surface is None:
+            hint = "当前环境不支持超分辨率"
+        elif self.video.sr_surface is not None and not self.video.sr_surface.is_gl_backend():
+            hint = "当前使用 CPU 高质量缩放"
+        self.sr_menu.set_items(labels, current, hint=hint)
+        self.sr_menu.show()
+        self._layout_hud()
+        self.sr_menu.raise_()
+
+    def _on_sr_menu_chosen(self, index: int) -> None:
+        if 0 <= index < len(superres.MODES):
+            self.set_super_resolution(superres.MODES[index][0])
+        self._close_popups()
+
+    def _sync_sr_btn(self) -> None:
+        label = superres.mode_label(self._sr_mode)
+        enabled = bool(self._sr_active)
+        supported = self._video_sink is not None and self.video.sr_surface is not None
+        self.sr_btn.setText("超分" if not enabled else f"超分·{label}")
+        self.sr_btn.setProperty("active", enabled)
+        self._repolish(self.sr_btn)
+        if not supported:
+            self.sr_btn.setToolTip("当前环境不支持超分辨率")
+        elif enabled:
+            backend = (
+                self.video.sr_surface.backend_name()
+                if self.video.sr_surface is not None
+                else ""
+            )
+            self.sr_btn.setToolTip(
+                f"超分辨率：{label}（{backend}；点击切换 禁用 / 效率 / 画质）"
+            )
+        else:
+            self.sr_btn.setToolTip("超分辨率：禁用（点击切换 禁用 / 效率 / 画质）")
+
+    def _apply_sr_pipeline(self) -> bool:
+        """按当前模式把播放器输出切到 QVideoSink 超分渲染或普通 QGraphicsVideoItem。"""
+        supported = (
+            self.player is not None
+            and self._video_sink is not None
+            and self.video.sr_surface is not None
+        )
+        want = supported and self._sr_mode != superres.MODE_OFF
+        if self.player is not None:
+            try:
+                if want and not self._use_sink:
+                    self.video.sr_surface.clear()
+                    self._sr_last_size = (0, 0)
+                    self.player.setVideoSink(self._video_sink)
+                    self._use_sink = True
+                elif not want and self._use_sink:
+                    if self.video.video_item is not None:
+                        self.player.setVideoOutput(self.video.video_item)
+                    self._use_sink = False
+            except Exception as exc:  # noqa: BLE001 - 切输出失败时退回普通画面
+                want = False
+                self._use_sink = False
+                self.console.write(f"超分辨率切换失败：{exc}，已恢复普通播放", "warn")
+        self._sr_active = bool(want)
+        self.video.set_sr_mode(self._sr_mode)
+        self.video.set_sr_active(self._sr_active)
+        self._sync_sr_btn()
+        self._update_info()
+        return self._sr_active
+
+    def set_super_resolution(self, mode, *, persist: bool = True) -> None:
+        """切换超分辨率模式（禁用 / 效率 / 画质）；默认写入配置供下次启动沿用。"""
+        new_mode = superres.normalize_mode(mode)
+        changed = new_mode != self._sr_mode
+        self._sr_mode = new_mode
+        if hasattr(self, "cfg") and self.cfg is not None:
+            self.cfg.player_super_resolution = new_mode
+            if persist and changed:
+                try:
+                    self.cfg.save()
+                except OSError as exc:
+                    self.console.write(f"超分辨率设置保存失败：{exc}", "warn")
+        active = self._apply_sr_pipeline()
+        if changed or not active:
+            if active:
+                backend = (
+                    self.video.sr_surface.backend_name()
+                    if self.video.sr_surface is not None
+                    else ""
+                )
+                self.console.write(
+                    f"{superres.describe(new_mode)} · 渲染：{backend}", "info"
+                )
+            else:
+                self.console.write(superres.describe(new_mode), "info")
+
+    def apply_config(self) -> None:
+        """设置页保存后同步超分辨率模式（不重复写配置）。"""
+        if self.cfg is None:
+            return
+        mode = superres.normalize_mode(
+            getattr(self.cfg, "player_super_resolution", superres.DEFAULT_MODE)
+        )
+        self.set_super_resolution(mode, persist=False)
+
+    def _on_sr_notice(self, message: str) -> None:
+        self.console.write(message, "warn")
+        self._sync_sr_btn()
+
+    def _on_video_frame(self, frame) -> None:
+        """QVideoSink 新帧 → 超分辨率输出层；同时维护原生尺寸与信息栏。"""
+        if self._closed or not self._sr_active or self.video.sr_surface is None:
+            return
+        try:
+            if frame is None or not frame.isValid():
+                return
+            image = frame.toImage()
+        except Exception:  # noqa: BLE001 - 单帧转换失败直接跳过
+            return
+        if image is None or image.isNull():
+            return
+        if image.format() != QImage.Format.Format_RGBA8888:
+            image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+        self._sr_frames_received += 1
+        size = (image.width(), image.height())
+        if size != self._sr_last_size:
+            self._sr_last_size = size
+            self.video.set_native_size(size[0], size[1])
+        self.video.sr_surface.set_frame(image)
 
     def _on_video_clicked(self) -> None:
         if self._popup_open():
@@ -2413,6 +2663,9 @@ QLabel#playerMenuHint {{
         self._duration_ms = 0
         self._track = None
         self._sub_choice = 0
+        self._sr_last_size = (0, 0)
+        if self.video.sr_surface is not None and self._sr_active:
+            self.video.sr_surface.clear()
         self.seek_slider.setRange(0, 0)
         self._sync_position_ui(0)
         self._set_hud_visible(True, force=True)
@@ -2552,6 +2805,8 @@ QLabel#playerMenuHint {{
         bits.append(self._video_path.name)
         if self._video_size[0] > 0 and self._video_size[1] > 0:
             bits.append(f"{self._video_size[0]}×{self._video_size[1]}")
+        if self._sr_mode != superres.MODE_OFF and self._sr_active:
+            bits.append(f"超分·{superres.mode_label(self._sr_mode)}")
         text = " · ".join(bits)
         self.info_label.setText(text)
         self.info_label.setToolTip(str(self._video_path))
@@ -2996,6 +3251,8 @@ QLabel#playerMenuHint {{
         # 关闭后播放器 stop() 仍可能排队发 positionChanged(0) / stateChanged：
         # 必须先标记已关闭，否则会把刚保存的进度覆盖成 0
         self._closed = True
+        if self.video.sr_surface is not None:
+            self.video.sr_surface.clear()
         if self.player is not None:
             try:
                 self.player.stop()
