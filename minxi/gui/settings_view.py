@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from ..core import btclient
 from ..core import config as config_mod
+from ..core import framegen
 from ..core import library as library_mod
 from ..core import llm, logfile
 from ..core import superres
@@ -453,6 +454,37 @@ class SettingsView(QWidget):
         sr_row.addStretch(1)
         player_options.addLayout(sr_row)
 
+        self.player_frame_gen = NoWheelComboBox(body)
+        for mode_value, mode_text in framegen.MODES:
+            self.player_frame_gen.addItem(mode_text, mode_value)
+        self.player_frame_gen.setMaximumWidth(110)
+        self.player_frame_gen.setToolTip(
+            "内置播放器的实时补帧（参考 mpv + VapourSynth / Magpie 的实时管道约束）：\n"
+            "禁用：直接按源帧率显示；\n"
+            "混合：相邻两帧按相位线性混合，最快，CPU 回退也可用；\n"
+            "光流：GPU 在低分辨率上做双向运动估计，再运动补偿插帧，平移镜头更清晰。\n"
+            "实时补帧需要等下一帧来配对，画面比声音晚约一个源帧间隔，"
+            "播放仍以音频为主时钟；源帧率已达目标时自动直通。"
+        )
+        self.player_frame_gen_fps = NoWheelComboBox(body)
+        for fps in framegen.FPS_OPTIONS:
+            self.player_frame_gen_fps.addItem(framegen.fps_label(fps), fps)
+        self.player_frame_gen_fps.setMaximumWidth(110)
+        self.player_frame_gen_fps.setToolTip(
+            "补帧的显示节奏上限：60 / 90 / 120 fps。\n"
+            "源帧到达间隔已短于目标帧间隔时不再插帧（直通），避免白费 GPU 又多一帧延迟；"
+            "目标帧率越高，GPU 与显示端压力越大。"
+        )
+        fg_row = QHBoxLayout()
+        fg_row.setContentsMargins(0, 0, 0, 0)
+        fg_row.setSpacing(8)
+        fg_row.addWidget(QLabel("实时补帧", body), 0)
+        fg_row.addWidget(self.player_frame_gen, 0)
+        fg_row.addWidget(QLabel("目标帧率", body), 0)
+        fg_row.addWidget(self.player_frame_gen_fps, 0)
+        fg_row.addStretch(1)
+        player_options.addLayout(fg_row)
+
         layout.addLayout(player_options)
         layout.addWidget(
             _hint(
@@ -465,7 +497,12 @@ class SettingsView(QWidget):
                 "· 超分辨率：GPU 着色器实时放大并修复动画线条（高光钳制 → 超采样放大 → "
                 "边缘修复锐化，类似 PiliPlus 的 Anime4K 着色器链）。「效率」较轻量，「画质」"
                 "超采样与双尺度修复更强；输出窗口不大于源视频时只做高质量重采样与修复，不强行放大。"
-                "播放页底部工具栏的「超分」按钮也可随时切换，立即生效。",
+                "播放页底部工具栏的「超分」按钮也可随时切换，立即生效。\n"
+                "· 实时补帧：解码帧按 PTS 组成 (A, B) 配对，低延迟、最新优先，按目标帧率轮询"
+                "相位合成中间帧；「混合」最快，「光流」用 GPU 双向运动估计 + 运动补偿，"
+                "平移镜头下更清晰。目标帧率可选 60 / 90 / 120 fps，源帧率已达标时自动直通。"
+                "实时补帧必然带来约一个源帧间隔的配对等待延迟，播放以音频为主时钟；"
+                "播放页「补帧」按钮可随时切换并查看输入 / 输出帧率、晚到配对与估算延迟。",
                 body,
             )
         )
@@ -705,6 +742,18 @@ class SettingsView(QWidget):
             )
         ):
             return True
+        if framegen.normalize_mode(self.player_frame_gen.currentData()) != (
+            framegen.normalize_mode(
+                getattr(cfg, "player_frame_gen", framegen.DEFAULT_MODE)
+            )
+        ):
+            return True
+        if framegen.normalize_fps(self.player_frame_gen_fps.currentData()) != (
+            framegen.normalize_fps(
+                getattr(cfg, "player_frame_gen_fps", framegen.DEFAULT_FPS)
+            )
+        ):
+            return True
         if self.cfg_edit.text().strip() != str(config_mod.config_path()):
             return True
         if self._selected_scale() != config_mod.normalize_ui_scale(cfg.ui_scale):
@@ -747,6 +796,16 @@ class SettingsView(QWidget):
         )
         sr_index = self.player_super_resolution.findData(sr_mode)
         self.player_super_resolution.setCurrentIndex(max(0, sr_index))
+        fg_mode = framegen.normalize_mode(
+            getattr(self.cfg, "player_frame_gen", framegen.DEFAULT_MODE)
+        )
+        fg_index = self.player_frame_gen.findData(fg_mode)
+        self.player_frame_gen.setCurrentIndex(max(0, fg_index))
+        fg_fps = framegen.normalize_fps(
+            getattr(self.cfg, "player_frame_gen_fps", framegen.DEFAULT_FPS)
+        )
+        fps_index = self.player_frame_gen_fps.findData(fg_fps)
+        self.player_frame_gen_fps.setCurrentIndex(max(0, fps_index))
         self._sync_history_limit_enabled(self.player_save_history.isChecked())
         self._refresh_path_note()
 
@@ -1201,6 +1260,12 @@ class SettingsView(QWidget):
 
         self.cfg.player_super_resolution = superres.normalize_mode(
             self.player_super_resolution.currentData()
+        )
+        self.cfg.player_frame_gen = framegen.normalize_mode(
+            self.player_frame_gen.currentData()
+        )
+        self.cfg.player_frame_gen_fps = framegen.normalize_fps(
+            self.player_frame_gen_fps.currentData()
         )
 
         if moving:

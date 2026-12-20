@@ -12,6 +12,15 @@ QtMultimedia 解码出的每一帧经 ``QVideoSink`` 交给这里：
 
 着色器按 mpv 的 ``glsl-shaders`` 多通道模型拆分：每个阶段输出到独立 FBO，
 下一阶段以纹理采样继续处理，最后写回屏幕。
+
+同一套输出层还承载内置播放器的**实时补帧**（``core.framegen`` 负责帧节奏）：
+- 混合：相邻两帧按相位线性混合；
+- 光流：在 1/8 与 1/4 分辨率的亮度图上做双向块匹配，得到前后向运动向量
+  （打包 + 3×3 离群抑制平滑），再按相位对 A / B 帧做运动补偿并混合，用双向
+  一致性抑制遮挡区的错误扭曲；运动向量只在新配对到来时计算一次，相位推进时
+  只重跑一趟全分辨率插值着色器；
+- 插帧结果在源分辨率生成，之后可继续走超分链（钳制 → 超采样 → 修复）或直接
+  呈现；没有 OpenGL 时退回 CPU 的两帧半透明叠加（仅混合）。
 """
 
 from __future__ import annotations
@@ -22,6 +31,7 @@ from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QSurfaceFormat
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
+from ..core import framegen
 from ..core import superres
 
 try:  # OpenGL 是可选的：缺 PySide6.QtOpenGLWidgets 时自动走 CPU 回退
@@ -269,33 +279,310 @@ void main() {
 """
 
 
+# ------------------------------------------------------------------ 补帧着色器
+
+# 直接呈现：uFlip=1 采样顶朝上的原始帧纹理，uFlip=0 采样已经是正向的离屏 FBO
+_BLIT_SHADER = """#version 330 core
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uTex;
+uniform vec2 uTexSize;
+uniform float uFlip;
+
+void main() {
+    vec2 uv = vec2(vUv.x, mix(vUv.y, 1.0 - vUv.y, uFlip));
+    fragColor = texture(uTex, clamp(uv, vec2(0.0), vec2(1.0)));
+}
+"""
+
+# 混合补帧：相邻两帧按相位线性混合（输出到正向 FBO）
+_BLEND_SHADER = """#version 330 core
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uTexA;
+uniform sampler2D uTexB;
+uniform vec2 uTexSize;
+uniform float uPhase;
+
+void main() {
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    vec4 a = texture(uTexA, clamp(uv, vec2(0.0), vec2(1.0)));
+    vec4 b = texture(uTexB, clamp(uv, vec2(0.0), vec2(1.0)));
+    fragColor = mix(a, b, clamp(uPhase, 0.0, 1.0));
+}
+"""
+
+# 亮度降采样：把原始帧按 uScale×uScale 的块平均成亮度图（3×3 网格采样），
+# 输出到正向 FBO（v=0 在画面底部），所以采样原始帧时要翻转 y。
+_LUMA_DOWN_SHADER = """#version 330 core
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uTex;
+uniform vec2 uTexSize;
+uniform float uScale;
+
+void main() {
+    vec2 size = max(uTexSize, vec2(1.0));
+    vec2 center = vec2(vUv.x * size.x, (1.0 - vUv.y) * size.y);
+    float acc = 0.0;
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 3; i++) {
+            vec2 off = (vec2(float(i), float(j)) - 1.0) * (uScale / 3.0);
+            vec2 p = clamp(center + off, vec2(0.5), size - 0.5) / size;
+            vec4 c = texture(uTex, p);
+            acc += dot(c.rgb, vec3(0.299, 0.587, 0.114));
+        }
+    }
+    fragColor = vec4(vec3(acc / 9.0), 1.0);
+}
+"""
+
+# 粗层运动估计：1/8 分辨率亮度图上做 ±4 像素（即全分辨率 ±32 像素）的
+# 5 点十字块匹配，输出编码后的运动向量（全分辨率像素，范围 ±uFlowRange）。
+_FLOW_COARSE_SHADER = """#version 330 core
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uLumaA;
+uniform sampler2D uLumaB;
+uniform vec2 uLumaSize;
+uniform float uFlowRange;
+uniform float uScale;
+
+float lumaAt(sampler2D t, vec2 uv) {
+    return texture(t, clamp(uv, vec2(0.0), vec2(1.0))).r;
+}
+
+void main() {
+    vec2 px = 1.0 / max(uLumaSize, vec2(1.0));
+    float bestCost = 1e9;
+    vec2 best = vec2(0.0);
+    for (int j = -4; j <= 4; j++) {
+        for (int i = -4; i <= 4; i++) {
+            vec2 v = vec2(float(i), float(j));
+            float cost = 0.0;
+            cost += abs(lumaAt(uLumaA, vUv) - lumaAt(uLumaB, vUv + v * px));
+            cost += abs(lumaAt(uLumaA, vUv + vec2(px.x, 0.0)) - lumaAt(uLumaB, vUv + (v + vec2(1.0, 0.0)) * px));
+            cost += abs(lumaAt(uLumaA, vUv - vec2(px.x, 0.0)) - lumaAt(uLumaB, vUv + (v - vec2(1.0, 0.0)) * px));
+            cost += abs(lumaAt(uLumaA, vUv + vec2(0.0, px.y)) - lumaAt(uLumaB, vUv + (v + vec2(0.0, 1.0)) * px));
+            cost += abs(lumaAt(uLumaA, vUv - vec2(0.0, px.y)) - lumaAt(uLumaB, vUv + (v - vec2(0.0, 1.0)) * px));
+            cost += 0.0015 * dot(v, v);
+            if (cost < bestCost) {
+                bestCost = cost;
+                best = v;
+            }
+        }
+    }
+    vec2 flowPx = best * uScale;
+    vec2 enc = clamp(flowPx / (2.0 * uFlowRange) + 0.5, 0.0, 1.0);
+    fragColor = vec4(enc, 0.0, 1.0);
+}
+"""
+
+# 细层运动估计：把粗层流场双线性放大到 1/4 分辨率亮度图，再在 ±1 像素内
+# 用 3×3 块匹配细化，输出编码后的全分辨率运动向量。
+_FLOW_REFINE_SHADER = """#version 330 core
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uLumaA;
+uniform sampler2D uLumaB;
+uniform sampler2D uCoarse;
+uniform vec2 uLumaSize;
+uniform float uFlowRange;
+uniform float uScale;
+
+float lumaAt(sampler2D t, vec2 uv) {
+    return texture(t, clamp(uv, vec2(0.0), vec2(1.0))).r;
+}
+vec2 decodeFlow(vec2 c) {
+    return (c - 0.5) * (2.0 * uFlowRange);
+}
+
+void main() {
+    vec2 px = 1.0 / max(uLumaSize, vec2(1.0));
+    vec2 coarsePx = decodeFlow(texture(uCoarse, vUv).rg);
+    vec2 base = coarsePx / uScale;
+    float bestCost = 1e9;
+    vec2 best = base;
+    for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+            vec2 cand = base + vec2(float(i), float(j));
+            float cost = 0.0;
+            for (int by = -1; by <= 1; by++) {
+                for (int bx = -1; bx <= 1; bx++) {
+                    vec2 o = vec2(float(bx), float(by));
+                    cost += abs(lumaAt(uLumaA, vUv + o * px) - lumaAt(uLumaB, vUv + (cand + o) * px));
+                }
+            }
+            cost += 0.0004 * dot(cand, cand);
+            if (cost < bestCost) {
+                bestCost = cost;
+                best = cand;
+            }
+        }
+    }
+    vec2 flowPx = best * uScale;
+    vec2 enc = clamp(flowPx / (2.0 * uFlowRange) + 0.5, 0.0, 1.0);
+    fragColor = vec4(enc, 0.0, 1.0);
+}
+"""
+
+# 流场打包 + 平滑：RG = 前向流（A→B），BA = 反向流（B→A），3×3 加权平滑并
+# 压低与中心差得太远的离群邻居（块边界上的误匹配）。
+_FLOW_PACK_SHADER = """#version 330 core
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uFwd;
+uniform sampler2D uBwd;
+uniform vec2 uFlowTexel;
+uniform float uFlowRange;
+
+vec2 decodeFlow(vec2 c) {
+    return (c - 0.5) * (2.0 * uFlowRange);
+}
+vec2 encodeFlow(vec2 v) {
+    return clamp(v / (2.0 * uFlowRange) + 0.5, 0.0, 1.0);
+}
+
+void main() {
+    vec2 f0 = decodeFlow(texture(uFwd, vUv).rg);
+    vec2 b0 = decodeFlow(texture(uBwd, vUv).rg);
+    vec2 fsum = vec2(0.0);
+    vec2 bsum = vec2(0.0);
+    float wfsum = 0.0;
+    float wbsum = 0.0;
+    for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+            vec2 o = vec2(float(i), float(j));
+            vec2 uv = clamp(vUv + o * uFlowTexel, vec2(0.0), vec2(1.0));
+            vec2 f = decodeFlow(texture(uFwd, uv).rg);
+            vec2 b = decodeFlow(texture(uBwd, uv).rg);
+            float wf = 1.0 / (1.0 + length(f - f0) * 0.25);
+            float wb = 1.0 / (1.0 + length(b - b0) * 0.25);
+            float wg = (i == 0 && j == 0) ? 1.0 : 0.5;
+            fsum += f * (wf * wg);
+            bsum += b * (wb * wg);
+            wfsum += wf * wg;
+            wbsum += wb * wg;
+        }
+    }
+    vec2 fOut = fsum / max(wfsum, 1e-5);
+    vec2 bOut = bsum / max(wbsum, 1e-5);
+    fragColor = vec4(encodeFlow(fOut), encodeFlow(bOut));
+}
+"""
+
+# 运动补偿插值：按前向流把 A 往后推 alpha、把 B 往前推 (1-alpha) 后混合；
+# 再用该位置的反向流做双向一致性检查，遮挡 / 误匹配区域退回局部线性混合。
+_FLOW_INTERP_SHADER = """#version 330 core
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uTexA;
+uniform sampler2D uTexB;
+uniform sampler2D uFlow;
+uniform vec2 uTexSize;
+uniform float uPhase;
+uniform float uFlowRange;
+
+vec2 decodeFlow(vec2 c) {
+    return (c - 0.5) * (2.0 * uFlowRange);
+}
+vec4 sampleRaw(sampler2D t, vec2 uprightUv) {
+    vec2 uv = vec2(clamp(uprightUv.x, 0.0, 1.0), 1.0 - clamp(uprightUv.y, 0.0, 1.0));
+    return texture(t, uv);
+}
+
+void main() {
+    vec2 size = max(uTexSize, vec2(1.0));
+    float alpha = clamp(uPhase, 0.0, 1.0);
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    vec4 aLin = texture(uTexA, uv);
+    vec4 bLin = texture(uTexB, uv);
+    vec4 pack = texture(uFlow, vUv);
+    vec2 fwd = decodeFlow(pack.rg);
+    vec2 posB = vUv + (1.0 - alpha) * fwd / size;
+    vec2 bwd = decodeFlow(texture(uFlow, clamp(posB, vec2(0.0), vec2(1.0))).ba);
+    float err = length(fwd + bwd);
+    float conf = clamp(1.0 - err / 3.0, 0.0, 1.0);
+    vec2 posA = vUv - alpha * fwd / size;
+    vec4 aWarp = sampleRaw(uTexA, posA);
+    vec4 bWarp = sampleRaw(uTexB, posB);
+    vec3 warped = mix(aWarp.rgb, bWarp.rgb, alpha);
+    vec3 localBlend = mix(aLin.rgb, bLin.rgb, alpha);
+    fragColor = vec4(mix(localBlend, warped, conf), 1.0);
+}
+"""
+
+
 class SoftwareVideoWidget(QWidget):
-    """CPU 回退渲染：没有 OpenGL 时用 Qt 的高质量平滑缩放显示帧。"""
+    """CPU 回退渲染：没有 OpenGL 时用 Qt 的高质量平滑缩放显示帧（补帧仅做两帧叠加）。"""
 
     backend_name = "CPU 回退"
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._image: QImage | None = None
+        self._prev_image: QImage | None = None
+        self._pair_active = False
+        self._phase = 0.0
         self._mode = superres.DEFAULT_MODE
+        self._fg_mode = framegen.MODE_OFF
         self.frames_painted = 0
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+
+    @staticmethod
+    def _normalize(image: QImage | None) -> QImage | None:
+        if image is None or image.isNull():
+            return None
+        if image.format() != QImage.Format.Format_RGBA8888:
+            return image.convertToFormat(QImage.Format.Format_RGBA8888)
+        return image
 
     def set_mode(self, mode: str) -> None:
         self._mode = superres.normalize_mode(mode)
         self.update()
 
-    def set_frame(self, image: QImage | None) -> None:
-        if image is None or image.isNull():
-            self._image = None
-        elif image.format() != QImage.Format.Format_RGBA8888:
-            self._image = image.convertToFormat(QImage.Format.Format_RGBA8888)
-        else:
-            self._image = image
+    def set_interp_mode(self, mode: str) -> None:
+        self._fg_mode = framegen.normalize_mode(mode)
+        if self._fg_mode == framegen.MODE_OFF:
+            self._pair_active = False
         self.update()
 
+    def set_frame(self, image: QImage | None) -> None:
+        self._pair_active = False
+        self._prev_image = None
+        self._image = self._normalize(image)
+        self.update()
+
+    def set_pair(self, prev_image: QImage | None, cur_image: QImage | None, phase: float = 0.0) -> None:
+        prev = self._normalize(prev_image)
+        cur = self._normalize(cur_image)
+        if prev is None or cur is None:
+            self.set_frame(cur)
+            return
+        self._prev_image = prev
+        self._image = cur
+        self._phase = max(0.0, min(1.0, float(phase)))
+        self._pair_active = True
+        self.update()
+
+    def set_phase(self, phase: float) -> None:
+        if not self._pair_active:
+            return
+        value = max(0.0, min(1.0, float(phase)))
+        if abs(value - self._phase) > 1e-4:
+            self._phase = value
+            self.update()
+
+    def clear_pair(self) -> None:
+        if self._pair_active:
+            self._pair_active = False
+            self._prev_image = None
+            self.update()
+
     def clear(self) -> None:
+        self._pair_active = False
+        self._prev_image = None
         self._image = None
         self.update()
 
@@ -304,12 +591,37 @@ class SoftwareVideoWidget(QWidget):
         try:
             rect = self.rect()
             painter.fillRect(rect, QColor("#000000"))
-            image = self._image
-            if image is None or image.isNull() or rect.width() <= 0 or rect.height() <= 0:
+            if rect.width() <= 0 or rect.height() <= 0:
                 return
             dpr = self.devicePixelRatioF() or 1.0
             target_w = max(1, int(round(rect.width() * dpr)))
             target_h = max(1, int(round(rect.height() * dpr)))
+            if (
+                self._pair_active
+                and self._prev_image is not None
+                and self._image is not None
+                and framegen.is_enabled(self._fg_mode)
+            ):
+                prev_scaled = self._prev_image.scaled(
+                    QSize(target_w, target_h),
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                painter.drawImage(QRectF(rect), prev_scaled)
+                if self._phase > 0.001:
+                    cur_scaled = self._image.scaled(
+                        QSize(target_w, target_h),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    painter.setOpacity(max(0.0, min(1.0, self._phase)))
+                    painter.drawImage(QRectF(rect), cur_scaled)
+                    painter.setOpacity(1.0)
+                self.frames_painted += 1
+                return
+            image = self._image
+            if image is None or image.isNull():
+                return
             scaled = image.scaled(
                 QSize(target_w, target_h),
                 Qt.AspectRatioMode.IgnoreAspectRatio,
@@ -343,6 +655,7 @@ if QOpenGLWidget is not None:
             except Exception:  # noqa: BLE001
                 pass
             self._mode = superres.DEFAULT_MODE
+            self._fg_mode = framegen.MODE_OFF
             self._image: QImage | None = None
             self._dirty = False
             self._gl = None
@@ -350,6 +663,32 @@ if QOpenGLWidget is not None:
             self._programs: dict[str, object] = {}
             self._tex = None
             self._tex_size = (0, 0)
+            # 补帧配对帧（A = prev，B = cur）与插值状态
+            self._pair_active = False
+            self._pair_prev: QImage | None = None
+            self._pair_cur: QImage | None = None
+            self._pair_prev_key = 0
+            self._pair_cur_key = 0
+            self._pair_phase = 0.0
+            self._pair_tex_a = None
+            self._pair_tex_b = None
+            self._pair_size_a = (0, 0)
+            self._pair_size_b = (0, 0)
+            self._flow_dirty = True
+            self._interp_dirty = True
+            self._fg_fbo_key: tuple[int, int] | None = None
+            self._fbo_luma_a8 = None
+            self._fbo_luma_b8 = None
+            self._fbo_luma_a4 = None
+            self._fbo_luma_b4 = None
+            self._fbo_flow_f8 = None
+            self._fbo_flow_b8 = None
+            self._fbo_flow_f4 = None
+            self._fbo_flow_b4 = None
+            self._fbo_flow = None
+            self._fbo_interp = None
+            self.flow_frames = 0
+            self.interp_frames = 0
             self._fbo_clamp = None
             self._fbo_h = None
             self._fbo_out = None
@@ -361,23 +700,103 @@ if QOpenGLWidget is not None:
             self.frames_painted = 0
 
         # ---- 外部接口 ----
+        @staticmethod
+        def _normalize_image(image: QImage | None) -> QImage | None:
+            if image is None or image.isNull():
+                return None
+            if image.format() != QImage.Format.Format_RGBA8888:
+                return image.convertToFormat(QImage.Format.Format_RGBA8888)
+            return image
+
         def set_mode(self, mode: str) -> None:
             self._mode = superres.normalize_mode(mode)
             self.update()
 
-        def set_frame(self, image: QImage | None) -> None:
-            if image is None or image.isNull():
-                self._image = None
-            elif image.format() != QImage.Format.Format_RGBA8888:
-                self._image = image.convertToFormat(QImage.Format.Format_RGBA8888)
-            else:
-                self._image = image
-            self._dirty = self._image is not None
+        def set_interp_mode(self, mode: str) -> None:
+            new_mode = framegen.normalize_mode(mode)
+            if new_mode == self._fg_mode:
+                return
+            self._fg_mode = new_mode
+            self._flow_dirty = True
+            self._interp_dirty = True
+            if new_mode == framegen.MODE_OFF:
+                self._pair_active = False
             self.update()
+
+        def set_frame(self, image: QImage | None) -> None:
+            self._pair_active = False
+            self._image = self._normalize_image(image)
+            self._dirty = self._image is not None
+            self._interp_dirty = True
+            self.update()
+
+        def set_pair(
+            self, prev_image: QImage | None, cur_image: QImage | None, phase: float = 0.0
+        ) -> None:
+            """新配对 (A=prev, B=cur)：复用上一对的 B 纹理，只上传新的一帧。"""
+            prev_img = self._normalize_image(prev_image)
+            cur_img = self._normalize_image(cur_image)
+            if prev_img is None or cur_img is None:
+                self.set_frame(cur_img)
+                return
+            prev_key = int(prev_img.cacheKey())
+            cur_key = int(cur_img.cacheKey())
+            swapped = (
+                self._pair_active
+                and self._pair_cur_key == prev_key
+                and self._pair_tex_a is not None
+                and self._pair_tex_b is not None
+            )
+            if swapped:
+                self._pair_tex_a, self._pair_tex_b = self._pair_tex_b, self._pair_tex_a
+                self._pair_size_a, self._pair_size_b = self._pair_size_b, self._pair_size_a
+                self._pair_tex_b, self._pair_size_b = self._update_frame_texture(
+                    self._pair_tex_b, self._pair_size_b, cur_img
+                )
+            else:
+                self._pair_tex_a, self._pair_size_a = self._update_frame_texture(
+                    self._pair_tex_a, self._pair_size_a, prev_img
+                )
+                self._pair_tex_b, self._pair_size_b = self._update_frame_texture(
+                    self._pair_tex_b, self._pair_size_b, cur_img
+                )
+            self._pair_prev = prev_img
+            self._pair_cur = cur_img
+            self._image = cur_img  # 尺寸变化 / 关闭补帧时可直接回退显示最新帧
+            self._pair_prev_key = prev_key
+            self._pair_cur_key = cur_key
+            self._pair_phase = max(0.0, min(1.0, float(phase)))
+            self._pair_active = True
+            self._flow_dirty = True
+            self._interp_dirty = True
+            self.update()
+
+        def set_phase(self, phase: float) -> None:
+            if not self._pair_active:
+                return
+            value = max(0.0, min(1.0, float(phase)))
+            if abs(value - self._pair_phase) > 1e-4:
+                self._pair_phase = value
+                self._interp_dirty = True
+                self.update()
+
+        def clear_pair(self) -> None:
+            if self._pair_active or self._pair_prev is not None:
+                self._pair_active = False
+                self._pair_prev = None
+                self._pair_cur = None
+                self._flow_dirty = True
+                self._interp_dirty = True
+                self.update()
 
         def clear(self) -> None:
             self._image = None
             self._dirty = False
+            self._pair_active = False
+            self._pair_prev = None
+            self._pair_cur = None
+            self._flow_dirty = True
+            self._interp_dirty = True
             self.update()
 
         # ---- OpenGL 生命周期 ----
@@ -399,6 +818,13 @@ if QOpenGLWidget is not None:
                     "lanczos_v": _LANCZOS_V_SHADER,
                     "restore_fast": _RESTORE_FAST_SHADER,
                     "restore_quality": _RESTORE_QUALITY_SHADER,
+                    "blit": _BLIT_SHADER,
+                    "blend": _BLEND_SHADER,
+                    "luma_down": _LUMA_DOWN_SHADER,
+                    "flow_coarse": _FLOW_COARSE_SHADER,
+                    "flow_refine": _FLOW_REFINE_SHADER,
+                    "flow_pack": _FLOW_PACK_SHADER,
+                    "flow_interp": _FLOW_INTERP_SHADER,
                 }
                 for name, source in sources.items():
                     program = QOpenGLShaderProgram()
@@ -428,32 +854,42 @@ if QOpenGLWidget is not None:
             self.update()
 
         # ---- 资源 ----
-        def _ensure_texture(self, image: QImage) -> None:
+        def _new_frame_texture(self, width: int, height: int):
+            tex = QOpenGLTexture(QOpenGLTexture.Target.Target2D)
+            tex.setFormat(QOpenGLTexture.TextureFormat.RGBA8_UNorm)
+            tex.setSize(width, height)
+            tex.setMipLevels(1)
+            tex.setMinificationFilter(QOpenGLTexture.Filter.Linear)
+            tex.setMagnificationFilter(QOpenGLTexture.Filter.Linear)
+            tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+            tex.allocateStorage(
+                QOpenGLTexture.PixelFormat.RGBA, QOpenGLTexture.PixelType.UInt8
+            )
+            return tex
+
+        def _update_frame_texture(self, tex, tex_size, image: QImage):
+            """把一帧上传进纹理；尺寸变了就重建，尺寸没变就原地覆盖（省分配）。"""
             size = (image.width(), image.height())
-            if self._tex is None or self._tex_size != size:
-                if self._tex is not None:
+            if tex is None or tex_size != size:
+                if tex is not None:
                     try:
-                        self._tex.destroy()
+                        tex.destroy()
                     except Exception:  # noqa: BLE001
                         pass
-                tex = QOpenGLTexture(QOpenGLTexture.Target.Target2D)
-                tex.setFormat(QOpenGLTexture.TextureFormat.RGBA8_UNorm)
-                tex.setSize(size[0], size[1])
-                tex.setMipLevels(1)
-                tex.setMinificationFilter(QOpenGLTexture.Filter.Linear)
-                tex.setMagnificationFilter(QOpenGLTexture.Filter.Linear)
-                tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
-                tex.allocateStorage(
-                    QOpenGLTexture.PixelFormat.RGBA, QOpenGLTexture.PixelType.UInt8
-                )
-                self._tex = tex
-                self._tex_size = size
-            self._tex.setData(
+                tex = self._new_frame_texture(size[0], size[1])
+                tex_size = size
+            tex.setData(
                 QOpenGLTexture.PixelFormat.RGBA,
                 QOpenGLTexture.PixelType.UInt8,
                 image.constBits(),
             )
             self.frames_uploaded += 1
+            return tex, tex_size
+
+        def _ensure_texture(self, image: QImage) -> None:
+            self._tex, self._tex_size = self._update_frame_texture(
+                self._tex, self._tex_size, image
+            )
 
         def _make_fbo(self, width: int, height: int):
             for internal in (_GL_RGBA16F, _GL_RGBA8):
@@ -484,6 +920,55 @@ if QOpenGLWidget is not None:
                 self._fbo_key = None
                 return False
             self._fbo_key = key
+            return True
+
+        def _ensure_fg_fbos(self, src_w: int, src_h: int) -> bool:
+            """补帧用的离屏帧缓冲：亮度金字塔、双向流场、插值结果。"""
+            key = (src_w, src_h)
+            if self._fg_fbo_key == key and self._fbo_interp is not None:
+                return True
+            self._fbo_luma_a8 = None
+            self._fbo_luma_b8 = None
+            self._fbo_luma_a4 = None
+            self._fbo_luma_b4 = None
+            self._fbo_flow_f8 = None
+            self._fbo_flow_b8 = None
+            self._fbo_flow_f4 = None
+            self._fbo_flow_b4 = None
+            self._fbo_flow = None
+            self._fbo_interp = None
+            self._fg_fbo_key = None
+            w8 = max(1, (src_w + 7) // 8)
+            h8 = max(1, (src_h + 7) // 8)
+            w4 = max(1, (src_w + 3) // 4)
+            h4 = max(1, (src_h + 3) // 4)
+            fbos = {
+                "luma_a8": self._make_fbo(w8, h8),
+                "luma_b8": self._make_fbo(w8, h8),
+                "luma_a4": self._make_fbo(w4, h4),
+                "luma_b4": self._make_fbo(w4, h4),
+                "flow_f8": self._make_fbo(w8, h8),
+                "flow_b8": self._make_fbo(w8, h8),
+                "flow_f4": self._make_fbo(w4, h4),
+                "flow_b4": self._make_fbo(w4, h4),
+                "flow": self._make_fbo(w4, h4),
+                "interp": self._make_fbo(src_w, src_h),
+            }
+            if any(fbo is None for fbo in fbos.values()):
+                return False
+            self._fbo_luma_a8 = fbos["luma_a8"]
+            self._fbo_luma_b8 = fbos["luma_b8"]
+            self._fbo_luma_a4 = fbos["luma_a4"]
+            self._fbo_luma_b4 = fbos["luma_b4"]
+            self._fbo_flow_f8 = fbos["flow_f8"]
+            self._fbo_flow_b8 = fbos["flow_b8"]
+            self._fbo_flow_f4 = fbos["flow_f4"]
+            self._fbo_flow_b4 = fbos["flow_b4"]
+            self._fbo_flow = fbos["flow"]
+            self._fbo_interp = fbos["interp"]
+            self._fg_fbo_key = key
+            self._flow_dirty = True
+            self._interp_dirty = True
             return True
 
         def _draw(
@@ -527,6 +1012,129 @@ if QOpenGLWidget is not None:
             self._vao.release()
             program.release()
 
+        def _draw_multi(
+            self,
+            program,
+            fbo,
+            view_w: int,
+            view_h: int,
+            textures: dict[str, int],
+            *,
+            vec2: dict[str, tuple[float, float]] | None = None,
+            floats: dict[str, float] | None = None,
+        ) -> None:
+            """多输入通道绘制：按 dict 顺序把纹理绑到纹理单元 0..N。"""
+            gl = self._gl
+            if fbo is None:
+                gl.glBindFramebuffer(_GL_FRAMEBUFFER, int(self._default_fbo))
+            else:
+                fbo.bind()
+            gl.glViewport(0, 0, int(view_w), int(view_h))
+            program.bind()
+            program_id = program.programId()
+            for unit, (name, tex_id) in enumerate(textures.items()):
+                loc = gl.glGetUniformLocation(program_id, name)
+                if loc >= 0:
+                    gl.glUniform1i(loc, unit)
+                gl.glActiveTexture(_GL_TEXTURE0 + unit)
+                gl.glBindTexture(_GL_TEXTURE_2D, int(tex_id))
+            for name, value in (vec2 or {}).items():
+                loc = gl.glGetUniformLocation(program_id, name)
+                if loc >= 0:
+                    gl.glUniform2f(loc, float(value[0]), float(value[1]))
+            for name, value in (floats or {}).items():
+                loc = gl.glGetUniformLocation(program_id, name)
+                if loc >= 0:
+                    gl.glUniform1f(loc, float(value))
+            self._vao.bind()
+            gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
+            self._vao.release()
+            program.release()
+
+        def _compute_flow(self, src_w: int, src_h: int) -> None:
+            """新配对到来时算一次双向运动场（亮度金字塔 → 粗 → 细 → 打包平滑）。"""
+            if not (self._pair_tex_a is not None and self._pair_tex_b is not None):
+                return
+            w8 = self._fbo_luma_a8.width()
+            h8 = self._fbo_luma_a8.height()
+            w4 = self._fbo_luma_a4.width()
+            h4 = self._fbo_luma_a4.height()
+            tex_a = self._pair_tex_a.textureId()
+            tex_b = self._pair_tex_b.textureId()
+            src_size = (float(src_w), float(src_h))
+            flow_range = framegen.FLOW_RANGE
+            programs = self._programs
+            # 1) 亮度金字塔（A/B 各 1/8 与 1/4）
+            for fbo, tex_id, scale in (
+                (self._fbo_luma_a8, tex_a, 8.0),
+                (self._fbo_luma_b8, tex_b, 8.0),
+                (self._fbo_luma_a4, tex_a, 4.0),
+                (self._fbo_luma_b4, tex_b, 4.0),
+            ):
+                self._draw_multi(
+                    programs["luma_down"], fbo, fbo.width(), fbo.height(),
+                    {"uTex": tex_id},
+                    vec2={"uTexSize": src_size},
+                    floats={"uScale": scale},
+                )
+            # 2) 粗层双向块匹配
+            for fbo, tex_a8, tex_b8 in (
+                (self._fbo_flow_f8, self._fbo_luma_a8.texture(), self._fbo_luma_b8.texture()),
+                (self._fbo_flow_b8, self._fbo_luma_b8.texture(), self._fbo_luma_a8.texture()),
+            ):
+                self._draw_multi(
+                    programs["flow_coarse"], fbo, w8, h8,
+                    {"uLumaA": tex_a8, "uLumaB": tex_b8},
+                    vec2={"uLumaSize": (float(w8), float(h8))},
+                    floats={"uFlowRange": flow_range, "uScale": 8.0},
+                )
+            # 3) 细层双向块匹配
+            for fbo, coarse, tex_a4, tex_b4 in (
+                (self._fbo_flow_f4, self._fbo_flow_f8.texture(),
+                 self._fbo_luma_a4.texture(), self._fbo_luma_b4.texture()),
+                (self._fbo_flow_b4, self._fbo_flow_b8.texture(),
+                 self._fbo_luma_b4.texture(), self._fbo_luma_a4.texture()),
+            ):
+                self._draw_multi(
+                    programs["flow_refine"], fbo, w4, h4,
+                    {"uLumaA": tex_a4, "uLumaB": tex_b4, "uCoarse": coarse},
+                    vec2={"uLumaSize": (float(w4), float(h4))},
+                    floats={"uFlowRange": flow_range, "uScale": 4.0},
+                )
+            # 4) 打包 + 离群抑制平滑
+            self._draw_multi(
+                programs["flow_pack"], self._fbo_flow, w4, h4,
+                {"uFwd": self._fbo_flow_f4.texture(), "uBwd": self._fbo_flow_b4.texture()},
+                vec2={"uFlowTexel": (1.0 / w4, 1.0 / h4)},
+                floats={"uFlowRange": flow_range},
+            )
+            self.flow_frames += 1
+            self._flow_dirty = False
+            self._interp_dirty = True
+
+        def _render_interp(self, src_w: int, src_h: int) -> None:
+            """按当前相位把 A/B 合成为一帧（相位推进时只重跑这一趟）。"""
+            tex_a = self._pair_tex_a.textureId()
+            tex_b = self._pair_tex_b.textureId()
+            size = (float(src_w), float(src_h))
+            phase = self._pair_phase
+            if self._fg_mode == framegen.MODE_FLOW:
+                self._draw_multi(
+                    self._programs["flow_interp"], self._fbo_interp, src_w, src_h,
+                    {"uTexA": tex_a, "uTexB": tex_b, "uFlow": self._fbo_flow.texture()},
+                    vec2={"uTexSize": size},
+                    floats={"uPhase": phase, "uFlowRange": framegen.FLOW_RANGE},
+                )
+            else:
+                self._draw_multi(
+                    self._programs["blend"], self._fbo_interp, src_w, src_h,
+                    {"uTexA": tex_a, "uTexB": tex_b},
+                    vec2={"uTexSize": size},
+                    floats={"uPhase": phase},
+                )
+            self.interp_frames += 1
+            self._interp_dirty = False
+
         # ---- 绘制 ----
         def paintGL(self) -> None:  # noqa: N802 - Qt 命名
             if self._failed:
@@ -540,18 +1148,51 @@ if QOpenGLWidget is not None:
                 out_w = max(1, int(round(self.width() * dpr)))
                 out_h = max(1, int(round(self.height() * dpr)))
                 image = self._image
-                mode = superres.normalize_mode(self._mode)
-                if not self._ready or mode == superres.MODE_OFF or image is None or image.isNull():
+                fg_on = framegen.is_enabled(self._fg_mode)
+                use_pair = (
+                    fg_on
+                    and self._pair_active
+                    and self._pair_tex_a is not None
+                    and self._pair_tex_b is not None
+                    and self._pair_size_a == self._pair_size_b
+                )
+                if use_pair:
+                    src_w, src_h = self._pair_size_b
+                elif image is not None and not image.isNull():
+                    src_w, src_h = image.width(), image.height()
+                else:
+                    src_w, src_h = 0, 0
+                if not self._ready or src_w <= 0 or src_h <= 0:
                     gl.glBindFramebuffer(_GL_FRAMEBUFFER, self._default_fbo)
                     gl.glViewport(0, 0, out_w, out_h)
                     gl.glClearColor(0.0, 0.0, 0.0, 1.0)
                     gl.glClear(_GL_COLOR_BUFFER_BIT)
                     return
-                src_w, src_h = image.width(), image.height()
-                if src_w <= 0 or src_h <= 0:
+                mode = superres.normalize_mode(self._mode)
+                # 补帧：源分辨率合成一帧（正向 FBO），可继续叠加超分链
+                if use_pair:
+                    if not self._ensure_fg_fbos(src_w, src_h):
+                        self._fail("无法创建补帧用离屏帧缓冲")
+                        return
+                    if self._flow_dirty:
+                        self._compute_flow(src_w, src_h)
+                    if self._interp_dirty:
+                        self._render_interp(src_w, src_h)
+                    current = self._fbo_interp.texture()
+                    source_is_raw = False
+                else:
+                    self._ensure_texture(image)
+                    self._dirty = False
+                    current = self._tex.textureId()
+                    source_is_raw = True
+                flip = 1.0 if source_is_raw else 0.0
+                if mode == superres.MODE_OFF:
+                    self._draw(
+                        self._programs["blit"], current, None,
+                        out_w, out_h, (src_w, src_h), flip=flip,
+                    )
+                    self.frames_painted += 1
                     return
-                self._ensure_texture(image)
-                self._dirty = False
                 if not self._ensure_fbos(src_w, src_h, out_w, out_h):
                     self._fail("无法创建离屏帧缓冲")
                     return
@@ -560,12 +1201,12 @@ if QOpenGLWidget is not None:
                 # 1) 高光钳制（去光环）
                 self._draw(
                     self._programs["clamp"],
-                    self._tex.textureId(),
+                    current,
                     self._fbo_clamp,
                     src_w,
                     src_h,
                     (src_w, src_h),
-                    flip=1.0,
+                    flip=flip,
                 )
                 current = self._fbo_clamp.texture()
                 # 2) 超采样放大 / 高质量重采样
@@ -634,7 +1275,9 @@ class SuperResolutionSurface(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._mode = superres.DEFAULT_MODE
+        self._fg_mode = framegen.DEFAULT_MODE
         self._image: QImage | None = None
+        self._pair_prev: QImage | None = None
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(0)
@@ -657,6 +1300,7 @@ class SuperResolutionSurface(QWidget):
             try:
                 self._gl_widget = GLVideoWidget(self)
                 self._gl_widget.set_mode(self._mode)
+                self._gl_widget.set_interp_mode(self._fg_mode)
                 self._gl_widget.failed.connect(self._on_gl_failed)
                 self._layout.addWidget(self._gl_widget)
             except Exception:  # noqa: BLE001
@@ -693,13 +1337,53 @@ class SuperResolutionSurface(QWidget):
 
     def set_frame(self, image: QImage | None) -> None:
         self._image = image
+        self._pair_prev = None
         # 两个后端都保存最新帧：当前可见的立即绘制，隐藏的留待切换 / 显示时用
         if self._gl_widget is not None:
             self._gl_widget.set_frame(image)
         self._software.set_frame(image)
 
+    # ---- 补帧 ----
+    def set_interp_mode(self, mode: str) -> None:
+        self._fg_mode = framegen.normalize_mode(mode)
+        if self._gl_widget is not None:
+            self._gl_widget.set_interp_mode(self._fg_mode)
+        self._software.set_interp_mode(self._fg_mode)
+
+    def set_pair(
+        self, prev_image: QImage | None, cur_image: QImage | None, phase: float = 0.0
+    ) -> None:
+        """新配对 (A=prev, B=cur)：两个后端都保存，隐藏后端留待切换时用。"""
+        self._pair_prev = prev_image
+        self._image = cur_image
+        if self._gl_widget is not None:
+            self._gl_widget.set_pair(prev_image, cur_image, phase)
+        self._software.set_pair(prev_image, cur_image, phase)
+
+    def set_phase(self, phase: float) -> None:
+        if self._gl_widget is not None:
+            self._gl_widget.set_phase(phase)
+        self._software.set_phase(phase)
+
+    def clear_pair(self) -> None:
+        self._pair_prev = None
+        if self._gl_widget is not None:
+            self._gl_widget.clear_pair()
+        self._software.clear_pair()
+
+    def interp_frames(self) -> int:
+        if self._gl_widget is not None:
+            return int(self._gl_widget.interp_frames)
+        return 0
+
+    def flow_frames(self) -> int:
+        if self._gl_widget is not None:
+            return int(self._gl_widget.flow_frames)
+        return 0
+
     def clear(self) -> None:
         self._image = None
+        self._pair_prev = None
         if self._gl_widget is not None:
             self._gl_widget.clear()
         self._software.clear()
@@ -719,8 +1403,12 @@ class SuperResolutionSurface(QWidget):
         self._fallback_timer.stop()
         self._layout.addWidget(self._software)
         self._software.set_mode(self._mode)
+        self._software.set_interp_mode(self._fg_mode)
         if self._image is not None:
-            self._software.set_frame(self._image)
+            if self._pair_prev is not None:
+                self._software.set_pair(self._pair_prev, self._image)
+            else:
+                self._software.set_frame(self._image)
         self._software.show()
         self.backend_changed.emit(f"超分辨率着色器不可用（{message}），已退回 CPU 高质量缩放")
 

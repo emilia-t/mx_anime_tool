@@ -64,6 +64,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import config as config_mod
+from ..core import framegen
 from ..core import player as player_mod
 from ..core import superres
 from . import theme
@@ -1311,6 +1312,21 @@ class PlayerView(QWidget):
         self._video_sink = None
         self._sr_frames_received = 0
         self._sr_last_size = (0, 0)
+        # 实时补帧：模式、目标帧率与帧节奏（QVideoFrame PTS 驱动）
+        self._fg_mode = framegen.normalize_mode(
+            getattr(cfg, "player_frame_gen", framegen.DEFAULT_MODE)
+        )
+        self._fg_fps = framegen.normalize_fps(
+            getattr(cfg, "player_frame_gen_fps", framegen.DEFAULT_FPS)
+        )
+        self._fg_active = False
+        self._fg_pacer = framegen.FramePacer(self._fg_fps, self._speed)
+        self._fg_timer = QTimer(self)
+        self._fg_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._fg_timer.timeout.connect(self._on_fg_tick)
+        self._fg_prev_image: QImage | None = None
+        self._fg_cur_image: QImage | None = None
+        self._fg_pair_active = False
 
         self._build_ui()
         self._apply_style()
@@ -1524,6 +1540,14 @@ class PlayerView(QWidget):
         self.sr_btn.setToolTip("超分辨率：禁用（点击切换 禁用 / 效率 / 画质）")
         self.sr_btn.clicked.connect(self._toggle_sr_menu)
 
+        self.fg_btn = QPushButton("补帧", self.bottom_hud)
+        self.fg_btn.setObjectName("playerHudTextBtn")
+        self.fg_btn.setFixedSize(68, 30)
+        self.fg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fg_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.fg_btn.setToolTip("实时补帧：禁用（点击切换模式与目标帧率）")
+        self.fg_btn.clicked.connect(self._toggle_fg_menu)
+
         self.mute_btn = self._hud_button(
             self.bottom_hud, size=30, icon_kind="volume"
         )
@@ -1551,6 +1575,7 @@ class PlayerView(QWidget):
         row.addWidget(self.episode_btn, 0)
         row.addWidget(self.subtitle_btn, 0)
         row.addWidget(self.sr_btn, 0)
+        row.addWidget(self.fg_btn, 0)
         row.addWidget(self.speed_btn, 0)
         row.addSpacing(4)
         row.addWidget(self.mute_btn, 0)
@@ -1590,6 +1615,10 @@ class PlayerView(QWidget):
         self.sr_menu = HudMenu(viewport, width=118)
         self.sr_menu.chosen.connect(self._on_sr_menu_chosen)
         self.sr_menu.hide()
+
+        self.fg_menu = HudMenu(viewport, width=250)
+        self.fg_menu.chosen.connect(self._on_fg_menu_chosen)
+        self.fg_menu.hide()
 
         # ---------------- 鼠标活动监测（自动隐藏 HUD） ----------------
         watch: list[QWidget] = [
@@ -2194,6 +2223,7 @@ QLabel#playerMenuHint {{
         self.sub_menu.hide()
         self.speed_menu.hide()
         self.sr_menu.hide()
+        self.fg_menu.hide()
         if had:
             self._restart_hud_timer()
 
@@ -2313,13 +2343,20 @@ QLabel#playerMenuHint {{
             self.sr_btn.setToolTip("超分辨率：禁用（点击切换 禁用 / 效率 / 画质）")
 
     def _apply_sr_pipeline(self) -> bool:
-        """按当前模式把播放器输出切到 QVideoSink 超分渲染或普通 QGraphicsVideoItem。"""
+        """统一特效输出管线：超分 / 补帧任一开启就切到 QVideoSink 输出层。
+
+        两者共用同一块 ``SuperResolutionSurface``：解码帧先按帧节奏配成 (A, B)，
+        在源分辨率合成中间帧，之后可继续走超分链或直接呈现；都关闭时回到
+        ``QGraphicsVideoItem`` 的原生画面。
+        """
         supported = (
             self.player is not None
             and self._video_sink is not None
             and self.video.sr_surface is not None
         )
-        want = supported and self._sr_mode != superres.MODE_OFF
+        sr_want = supported and self._sr_mode != superres.MODE_OFF
+        fg_want = supported and framegen.is_enabled(self._fg_mode)
+        want = bool(sr_want or fg_want)
         if self.player is not None:
             try:
                 if want and not self._use_sink:
@@ -2334,11 +2371,20 @@ QLabel#playerMenuHint {{
             except Exception as exc:  # noqa: BLE001 - 切输出失败时退回普通画面
                 want = False
                 self._use_sink = False
-                self.console.write(f"超分辨率切换失败：{exc}，已恢复普通播放", "warn")
+                self.console.write(f"特效输出切换失败：{exc}，已恢复普通播放", "warn")
         self._sr_active = bool(want)
+        self._fg_active = bool(fg_want and want)
         self.video.set_sr_mode(self._sr_mode)
         self.video.set_sr_active(self._sr_active)
+        if self.video.sr_surface is not None:
+            self.video.sr_surface.set_interp_mode(
+                self._fg_mode if self._fg_active else framegen.MODE_OFF
+            )
+        if not self._fg_active:
+            self._reset_fg_pair()
+        self._update_fg_timer()
         self._sync_sr_btn()
+        self._sync_fg_btn()
         self._update_info()
         return self._sr_active
 
@@ -2369,20 +2415,164 @@ QLabel#playerMenuHint {{
                 self.console.write(superres.describe(new_mode), "info")
 
     def apply_config(self) -> None:
-        """设置页保存后同步超分辨率模式（不重复写配置）。"""
+        """设置页保存后同步特效模式（不重复写配置）。"""
         if self.cfg is None:
             return
         mode = superres.normalize_mode(
             getattr(self.cfg, "player_super_resolution", superres.DEFAULT_MODE)
         )
         self.set_super_resolution(mode, persist=False)
+        self.set_frame_gen(
+            framegen.normalize_mode(
+                getattr(self.cfg, "player_frame_gen", framegen.DEFAULT_MODE)
+            ),
+            persist=False,
+        )
+        self.set_frame_gen_fps(
+            framegen.normalize_fps(
+                getattr(self.cfg, "player_frame_gen_fps", framegen.DEFAULT_FPS)
+            ),
+            persist=False,
+        )
 
     def _on_sr_notice(self, message: str) -> None:
         self.console.write(message, "warn")
+        if (
+            self._fg_mode == framegen.MODE_FLOW
+            and self.video.sr_surface is not None
+            and not self.video.sr_surface.is_gl_backend()
+        ):
+            self.console.write("实时补帧已降级为两帧叠加：光流需要 OpenGL 3.3", "warn")
         self._sync_sr_btn()
+        self._sync_fg_btn()
+
+    # ------------------------------------------------------------------ 实时补帧
+
+    def _fg_hint(self) -> str:
+        """按钮提示 / 菜单提示：模式说明 + 实时管道指标。"""
+        text = framegen.describe(self._fg_mode, self._fg_fps)
+        if not framegen.is_enabled(self._fg_mode):
+            return f"{text}\n配对等待：需要等下一帧到来才能合成中间帧，画面比声音晚约一个源帧间隔。"
+        if self._video_sink is None or self.video.sr_surface is None:
+            return f"{text}\n当前环境不支持（缺少 QVideoSink 输出层）。"
+        if not self.video.sr_surface.is_gl_backend():
+            return f"{text}\n当前为 CPU 回退：仅混合模式可用半透明叠加，光流需要 OpenGL。"
+        stats = self._fg_pacer.snapshot()
+        if stats.passthrough:
+            state = "源帧率已达到目标，直通显示（不插帧）"
+        else:
+            state = (
+                f"输入 {stats.input_fps:.0f} → 输出 {stats.output_fps:.0f} fps"
+                f" · 已合成 {stats.synthesized} 帧 · 晚到配对 {stats.late_pairs}"
+            )
+        return (
+            f"{text}\n{state}\n"
+            f"缓冲 {stats.buffered} 帧 · 配对等待约 {stats.latency_ms:.0f} ms"
+            "（以音频为主时钟，不累积延迟）"
+        )
+
+    def _toggle_fg_menu(self) -> None:
+        if self._popup_kind == "fg":
+            self._close_popups()
+            return
+        self._close_popups()
+        self._popup_kind = "fg"
+        self._prepare_popup("fg")
+        labels = [label for _mode, label in framegen.MODES]
+        labels += [f"目标 {framegen.fps_label(fps)}" for fps in framegen.FPS_OPTIONS]
+        self.fg_menu.set_items(
+            labels, framegen.mode_index(self._fg_mode), hint=self._fg_hint()
+        )
+        self.fg_menu.show()
+        self._layout_hud()
+        self.fg_menu.raise_()
+
+    def _on_fg_menu_chosen(self, index: int) -> None:
+        modes = len(framegen.MODES)
+        if 0 <= index < modes:
+            self.set_frame_gen(framegen.MODES[index][0])
+        elif modes <= index < modes + len(framegen.FPS_OPTIONS):
+            self.set_frame_gen_fps(framegen.FPS_OPTIONS[index - modes])
+        self._close_popups()
+
+    def _sync_fg_btn(self) -> None:
+        label = framegen.mode_label(self._fg_mode)
+        enabled = bool(self._fg_active)
+        self.fg_btn.setText("补帧" if not enabled else f"补帧·{label}")
+        self.fg_btn.setProperty("active", enabled)
+        self._repolish(self.fg_btn)
+        self.fg_btn.setToolTip(self._fg_hint())
+
+    def set_frame_gen(self, mode, *, persist: bool = True) -> None:
+        """切换补帧模式（禁用 / 混合 / 光流）；默认写入配置供下次启动沿用。"""
+        new_mode = framegen.normalize_mode(mode)
+        changed = new_mode != self._fg_mode
+        self._fg_mode = new_mode
+        if hasattr(self, "cfg") and self.cfg is not None:
+            self.cfg.player_frame_gen = new_mode
+            if persist and changed:
+                try:
+                    self.cfg.save()
+                except OSError as exc:
+                    self.console.write(f"补帧设置保存失败：{exc}", "warn")
+        self._apply_sr_pipeline()
+        if changed:
+            self.console.write(framegen.describe(new_mode, self._fg_fps), "info")
+
+    def set_frame_gen_fps(self, fps, *, persist: bool = True) -> None:
+        """切换目标输出帧率（60 / 90 / 120）；显示节奏与定时器间隔同步收敛。"""
+        value = framegen.normalize_fps(fps)
+        changed = value != self._fg_fps
+        self._fg_fps = value
+        self._fg_pacer.set_target_fps(value)
+        self._update_fg_timer()
+        if hasattr(self, "cfg") and self.cfg is not None:
+            self.cfg.player_frame_gen_fps = value
+            if persist and changed:
+                try:
+                    self.cfg.save()
+                except OSError as exc:
+                    self.console.write(f"补帧设置保存失败：{exc}", "warn")
+        self._sync_fg_btn()
+        self._update_info()
+        if changed:
+            self.console.write(f"补帧目标帧率：{framegen.fps_label(value)}", "info")
+
+    def _update_fg_timer(self) -> None:
+        playing = (
+            self.player is not None
+            and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        )
+        if self._fg_active and playing and not self._closed:
+            self._fg_timer.setInterval(max(1, int(round(1000.0 / max(1, self._fg_fps)))))
+            if not self._fg_timer.isActive():
+                self._fg_timer.start()
+        else:
+            self._fg_timer.stop()
+
+    def _reset_fg_pair(self) -> None:
+        """切集 / 跳转 / 暂停恢复 / 关闭补帧：丢弃旧配对与节奏统计。"""
+        self._fg_pacer.reset()
+        self._fg_prev_image = None
+        self._fg_cur_image = None
+        self._fg_pair_active = False
+        surface = getattr(getattr(self, "video", None), "sr_surface", None)
+        if surface is not None:
+            surface.clear_pair()
+
+    def _on_fg_tick(self) -> None:
+        """显示节拍：按目标帧率轮询相位，只在需要时重绘一次插值帧。"""
+        if self._closed or not self._fg_active or not self._fg_pair_active:
+            return
+        surface = getattr(getattr(self, "video", None), "sr_surface", None)
+        if surface is None:
+            return
+        phase = self._fg_pacer.poll()
+        if phase is not None:
+            surface.set_phase(phase)
 
     def _on_video_frame(self, frame) -> None:
-        """QVideoSink 新帧 → 超分辨率输出层；同时维护原生尺寸与信息栏。"""
+        """QVideoSink 新帧 → 帧节奏 / 特效输出层；同时维护原生尺寸与信息栏。"""
         if self._closed or not self._sr_active or self.video.sr_surface is None:
             return
         try:
@@ -2391,6 +2581,10 @@ QLabel#playerMenuHint {{
             image = frame.toImage()
         except Exception:  # noqa: BLE001 - 单帧转换失败直接跳过
             return
+        try:  # QVideoFrame.startTime() 在部分 Qt 版本缺失：退回按估计帧间隔外推
+            pts = int(frame.startTime())
+        except Exception:  # noqa: BLE001
+            pts = -1
         if image is None or image.isNull():
             return
         if image.format() != QImage.Format.Format_RGBA8888:
@@ -2400,7 +2594,28 @@ QLabel#playerMenuHint {{
         if size != self._sr_last_size:
             self._sr_last_size = size
             self.video.set_native_size(size[0], size[1])
-        self.video.sr_surface.set_frame(image)
+        surface = self.video.sr_surface
+        if not self._fg_active:
+            surface.set_frame(image)
+            return
+        result = self._fg_pacer.push_frame(pts if pts >= 0 else None)
+        prev = self._fg_cur_image
+        self._fg_cur_image = image
+        if result.reset:
+            self._fg_prev_image = None
+            self._fg_pair_active = False
+            surface.clear_pair()
+            surface.set_frame(image)
+            return
+        if result.paired and not result.passthrough and prev is not None:
+            self._fg_prev_image = prev
+            self._fg_pair_active = True
+            surface.set_pair(prev, image, self._fg_pacer.phase())
+        else:
+            self._fg_prev_image = None
+            self._fg_pair_active = False
+            surface.clear_pair()
+            surface.set_frame(image)
 
     def _on_video_clicked(self) -> None:
         if self._popup_open():
@@ -2664,6 +2879,7 @@ QLabel#playerMenuHint {{
         self._track = None
         self._sub_choice = 0
         self._sr_last_size = (0, 0)
+        self._reset_fg_pair()
         if self.video.sr_surface is not None and self._sr_active:
             self.video.sr_surface.clear()
         self.seek_slider.setRange(0, 0)
@@ -2807,6 +3023,10 @@ QLabel#playerMenuHint {{
             bits.append(f"{self._video_size[0]}×{self._video_size[1]}")
         if self._sr_mode != superres.MODE_OFF and self._sr_active:
             bits.append(f"超分·{superres.mode_label(self._sr_mode)}")
+        if self._fg_active:
+            bits.append(
+                f"补帧·{framegen.mode_label(self._fg_mode)} {framegen.fps_label(self._fg_fps)}"
+            )
         text = " · ".join(bits)
         self.info_label.setText(text)
         self.info_label.setToolTip(str(self._video_path))
@@ -2989,6 +3209,8 @@ QLabel#playerMenuHint {{
         self._set_play_state("stopped")
         self._sync_position_ui(0)
         self._update_subtitle(0)
+        self._reset_fg_pair()
+        self._fg_timer.stop()
 
     def _seek_to(self, position_ms: int) -> None:
         if not self._available or self.player is None:
@@ -3003,6 +3225,8 @@ QLabel#playerMenuHint {{
         self._sync_position_ui(target)
         self._update_subtitle(target)
         self._remember_current_resume(target)
+        if self._fg_active:
+            self._reset_fg_pair()
         if self._video_path is not None:
             self.progress_changed.emit(
                 str(self._video_path), target, max(0, int(self._duration_ms))
@@ -3026,6 +3250,7 @@ QLabel#playerMenuHint {{
         self._speed = value
         if self.player is not None:
             self.player.setPlaybackRate(self._speed)
+        self._fg_pacer.set_rate(self._speed)
         label = self._speed_label()
         self.speed_btn.setText(label)
         self.speed_btn.setToolTip(f"播放倍速：{label}")
@@ -3163,10 +3388,14 @@ QLabel#playerMenuHint {{
         if self._closed:
             self._tick.stop()
             self._resume_timer.stop()
+            self._fg_timer.stop()
             return
+        was_playing = self._play_state == "playing"
         if state == QMediaPlayer.PlaybackState.PlayingState:
             self._tick.start()
             self._set_play_state("playing")
+            if not was_playing and self._fg_active:
+                self._reset_fg_pair()
             if not self._resume_applied and self._pending_resume_ms > 0:
                 self._resume_timer.start()
         elif state == QMediaPlayer.PlaybackState.PausedState:
@@ -3177,12 +3406,14 @@ QLabel#playerMenuHint {{
             self._tick.stop()
             if self._play_state not in ("loading", "error"):
                 self._set_play_state("stopped")
+        self._update_fg_timer()
 
     def _on_media_status_changed(self, status) -> None:
         if self._closed:
             return
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
             self._tick.stop()
+            self._fg_timer.stop()
             self._resume_timer.stop()
             self._pending_resume_ms = 0
             self._resume_applied = True
@@ -3245,9 +3476,11 @@ QLabel#playerMenuHint {{
 
     def shutdown(self) -> None:
         self._tick.stop()
+        self._fg_timer.stop()
         self._hud_timer.stop()
         self._resume_timer.stop()
         self._emit_current_progress()
+        self._reset_fg_pair()
         # 关闭后播放器 stop() 仍可能排队发 positionChanged(0) / stateChanged：
         # 必须先标记已关闭，否则会把刚保存的进度覆盖成 0
         self._closed = True

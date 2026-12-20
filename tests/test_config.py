@@ -268,6 +268,35 @@ class TestUiScale(TempAppData):
         path.write_text('{"player_super_resolution": "8k"}', encoding="utf-8")
         self.assertEqual(config_mod.Config.load().player_super_resolution, "off")
 
+    def test_frame_gen_default_and_invalid_normalized(self) -> None:
+        cfg = config_mod.Config()
+        self.assertEqual(cfg.player_frame_gen, "off")
+        self.assertEqual(cfg.player_frame_gen_fps, 60)
+        cfg.player_frame_gen = "flow"
+        cfg.player_frame_gen_fps = 90
+        cfg.save()
+        data = json.loads(config_mod.config_path().read_text(encoding="utf-8"))
+        self.assertEqual(data["player_frame_gen"], "flow")
+        self.assertEqual(data["player_frame_gen_fps"], 90)
+        loaded = config_mod.Config.load()
+        self.assertEqual(loaded.player_frame_gen, "flow")
+        self.assertEqual(loaded.player_frame_gen_fps, 90)
+
+        # 旧配置缺字段 → 默认 off / 60；坏值 / 中文标签载入时收敛
+        path = config_mod.config_path()
+        path.write_text('{"ui_scale": 125}', encoding="utf-8")
+        old = config_mod.Config.load()
+        self.assertEqual(old.player_frame_gen, "off")
+        self.assertEqual(old.player_frame_gen_fps, 60)
+        path.write_text('{"player_frame_gen": "光流", "player_frame_gen_fps": 120}', encoding="utf-8")
+        loaded = config_mod.Config.load()
+        self.assertEqual(loaded.player_frame_gen, "flow")
+        self.assertEqual(loaded.player_frame_gen_fps, 120)
+        path.write_text('{"player_frame_gen": "dlss", "player_frame_gen_fps": 144}', encoding="utf-8")
+        loaded = config_mod.Config.load()
+        self.assertEqual(loaded.player_frame_gen, "off")
+        self.assertEqual(loaded.player_frame_gen_fps, 60)
+
 
 if __name__ == "__main__":
     unittest.main()

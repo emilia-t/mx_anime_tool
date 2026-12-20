@@ -112,6 +112,10 @@ class Config:
     player_history_limit: int = 100
     # 播放器超分辨率：off / efficiency / quality（禁用 / 效率 / 画质，由 superres 模块规范化）
     player_super_resolution: str = "off"
+    # 播放器实时补帧：off / blend / flow（禁用 / 混合 / 光流，由 framegen 模块规范化）
+    player_frame_gen: str = "off"
+    # 播放器实时补帧的目标输出帧率：60 / 90 / 120（坏值回落 60）
+    player_frame_gen_fps: int = 60
     video_exts: list[str] = field(
         default_factory=lambda: [".mkv", ".mp4", ".avi", ".m2ts", ".ts", ".mov"]
     )
@@ -181,6 +185,7 @@ class Config:
             cfg = cls(**{k: v for k, v in raw.items() if k in known})
 
         # 日志目录随配置一起生效，CLI 与界面都不必各自记着设置它
+        from . import framegen
         from . import logfile
         from . import superres
 
@@ -189,6 +194,9 @@ class Config:
         cfg.player_super_resolution = superres.normalize_mode(
             cfg.player_super_resolution
         )
+        # 补帧模式与目标帧率同样收敛成 off / blend / flow 与 60 / 90 / 120
+        cfg.player_frame_gen = framegen.normalize_mode(cfg.player_frame_gen)
+        cfg.player_frame_gen_fps = framegen.normalize_fps(cfg.player_frame_gen_fps)
         return cfg
 
     def save(self) -> None:
