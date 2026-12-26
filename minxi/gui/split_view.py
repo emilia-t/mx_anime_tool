@@ -39,7 +39,7 @@ from ..core import lang, split
 from . import theme
 from .console import ConsoleWidget
 from .task import Task
-from .widgets import page_header, set_variant
+from .widgets import set_variant
 
 MODE_CHOICES = (
     (split.MODE_AUTO, "自动（先样式，再按行，最后按分隔符）"),
@@ -178,12 +178,6 @@ class SplitView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(8)
-        layout.addWidget(
-            page_header(
-                "多语言字幕批量拆分",
-                "一个双语字幕拆成每种语言一份；原文件不动，输出就近或指定目录。",
-            )
-        )
         layout.addLayout(grid)
         layout.addLayout(bar)
         layout.addWidget(self.hint)

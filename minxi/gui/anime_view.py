@@ -42,7 +42,7 @@ from . import theme
 from .console import ConsoleWidget
 from .notify import TrayNotifier
 from .task import Task
-from .widgets import page_header, set_variant
+from .widgets import set_variant
 
 SEARCH_LIMIT = 20  # 每个来源最多取几条
 SEARCH_FLUSH_MS = 2000  # 搜索过程中每隔 2 秒把新搜到的结果追加进列表
@@ -320,13 +320,6 @@ class AnimeView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(0)
-        layout.addWidget(
-            page_header(
-                "动漫番剧搜索下载",
-                "多站搜索动漫 BT 种子：内置下载器直接下，也可交给比特彗星。",
-            )
-        )
-        layout.addSpacing(4)
         layout.addWidget(splitter, 1)
 
         # 任务轮询：只刷新任务表；结果表不重绘

@@ -46,7 +46,7 @@ from ..core import airename, config as config_mod, llm
 from . import theme
 from .console import ConsoleWidget
 from .task import Task
-from .widgets import page_header, set_variant
+from .widgets import set_variant
 
 HISTORY_LIMIT = 30
 PREVIEW_ROWS = 500
@@ -548,13 +548,6 @@ class AiRenameView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(8)
-        layout.addWidget(
-            page_header(
-                "文件批量重命名AI",
-                "勾好文件和目录，写一句需求（历史需求点一下填回）；自动扫描类型，"
-                "仅勾选类型参与改名、不动内容，先预览再执行。",
-            )
-        )
         layout.addLayout(top)
         layout.addWidget(self.picked)
         layout.addLayout(types_row)

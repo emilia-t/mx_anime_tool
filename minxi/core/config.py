@@ -23,9 +23,10 @@ APP_NAME = "minxi"
 ENV_CONFIG = "MINXI_CONFIG"
 POINTER_NAME = "config.path"
 
-# 界面大小（百分比）：默认 100%，另设 125%–300% 六档；超过默认值时经 QT_SCALE_FACTOR 整界面等比放大
+# 界面大小（百分比）：默认 100%，另设 115% / 130% / 145% / 160% 四档（共 5 档）；
+# 超过默认值时经 QT_SCALE_FACTOR 整界面等比放大
 UI_SCALE_DEFAULT = 100
-UI_SCALES: tuple[int, ...] = (100, 125, 150, 175, 200, 250, 300)
+UI_SCALES: tuple[int, ...] = (100, 115, 130, 145, 160)
 
 
 def normalize_ui_scale(value: object) -> int:
@@ -40,7 +41,7 @@ def normalize_ui_scale(value: object) -> int:
 
 
 def ui_scale_factor(percent: int) -> str:
-    """把 125 这样的百分比换成 QT_SCALE_FACTOR 用的字符串（如 "1.25"）。"""
+    """把 115 这样的百分比换成 QT_SCALE_FACTOR 用的字符串（如 "1.15"）。"""
     scale = normalize_ui_scale(percent)
     return f"{scale / 100:.2f}".rstrip("0").rstrip(".")
 
@@ -146,10 +147,10 @@ class Config:
     # 字幕在线搜索：记住勾选的来源，免得每次重选
     subsearch_sources: list[str] = field(default_factory=lambda: ["assrt", "dmhy"])
     subsearch_overwrite: bool = False
-    # 文件批量删除记住的目录、递归开关与类型排序方式
-    cleanup_dir: str = ""
-    cleanup_recursive: bool = True
-    cleanup_sort: str = "count"
+    # 视频书签：默认标签颜色覆盖（标签名 → #RRGGBB；未覆盖的沿用 core.bookmarks 内置默认色）
+    bookmark_tag_colors: dict[str, str] = field(default_factory=dict)
+    # 书签管理页排序：newest（新→旧，默认）/ oldest（旧→新）
+    bookmark_sort: str = "newest"
     # 动漫番剧搜索下载：来源勾选、保存目录、下载方式（builtin 内置 / bitcomet）
     anime_sources: list[str] = field(
         default_factory=lambda: ["dmhy", "mikan", "nyaa", "acgrip"]

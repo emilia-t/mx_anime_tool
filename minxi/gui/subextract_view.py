@@ -33,7 +33,7 @@ from ..core import subextract
 from . import theme
 from .console import ConsoleWidget
 from .task import Task
-from .widgets import page_header, set_variant
+from .widgets import set_variant
 
 COLUMNS = ("MKV 文件", "字幕流", "语言代码", "格式", "状态", "输出字幕 / 说明")
 WIDTHS = (None, 156, 74, 78, 88, None)  # None = 拉伸
@@ -240,12 +240,6 @@ class SubextractView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(8)
-        layout.addWidget(
-            page_header(
-                "MKV内嵌字幕提取",
-                "递归扫描 .mkv，并发提取内嵌字幕到视频同级目录（不覆盖已有文件）。",
-            )
-        )
         layout.addLayout(grid)
         layout.addWidget(self.type_panel)
         layout.addLayout(bar)

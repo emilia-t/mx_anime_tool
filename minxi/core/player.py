@@ -13,6 +13,7 @@ import bisect
 import html
 import re
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -412,6 +413,10 @@ def _pgs_palette_color(y: int, cr: int, cb: int, alpha: int, *, hd: bool) -> byt
     return bytes((clamp(r), clamp(g), clamp(b), max(0, min(255, int(alpha)))))
 
 
+# PGS 段类型（PCS / PDS / ODS / WDS / END），MKV 内嵌块与 .sup 通用。
+_PGS_SEGMENT_TYPES = frozenset({0x14, 0x15, 0x16, 0x17, 0x80})
+
+
 def read_sup_cues(path: Path | str) -> list[ImageCue]:
     """解析 PGS / SUP 图形字幕为按时间排列的 ``ImageCue``（像素按需延迟解码）。
 
@@ -430,6 +435,46 @@ def read_sup_cues(path: Path | str) -> list[ImageCue]:
     with memoryview(data) as view:
         image_cues = _parse_sup_view(view)
     return image_cues
+
+
+def read_embedded_pgs_cues(
+    blocks: list[tuple[int, int | None, bytes]],
+) -> list[ImageCue]:
+    """把 MKV 内嵌 PGS 块解析成 ``ImageCue``，复用 ``.sup`` 的段解析器。
+
+    Matroska 的 PGS 块里通常是 zlib 压缩的 PGS 段序列（``段类型 + 段长 + 数据``），
+    没有 SUP 的 ``PG + PTS + DTS`` 包头，时间戳只在块头里。这里为每个块补上
+    90 kHz 时间戳、封装成内存中的 SUP 字节流，再交给 ``_parse_sup_view`` 统一解析
+    PCS / WDS / PDS / ODS / END、调色板与对象分片，保证内嵌轨道与外挂 ``.sup``
+    走完全相同的解码与渲染路径。任何结构问题抛 ``ValueError``，由调用方收敛。
+    """
+    packed = bytearray()
+    for start_ms, _duration_ms, payload in blocks:
+        if not payload:
+            continue
+        try:
+            raw = zlib.decompress(bytes(payload))
+        except zlib.error:
+            raw = bytes(payload)  # 未压缩的 PGS 段序列
+        pts = max(0, int(start_ms)) * 90  # 毫秒 → 90 kHz
+        if pts > 0xFFFFFFFF:
+            pts = 0xFFFFFFFF
+        stamp = pts.to_bytes(4, "big")
+        pos = 0
+        while pos < len(raw):
+            if pos + 3 > len(raw):
+                break
+            seg_type = raw[pos]
+            seg_size = int.from_bytes(raw[pos + 1 : pos + 3], "big")
+            end = pos + 3 + seg_size
+            if seg_type not in _PGS_SEGMENT_TYPES or end > len(raw):
+                break
+            packed += b"PG" + stamp + stamp + raw[pos:end]
+            pos = end
+    if not packed:
+        return []
+    with memoryview(bytes(packed)) as view:
+        return _parse_sup_view(view)
 
 
 def _parse_sup_view(view: memoryview) -> list[ImageCue]:
@@ -829,19 +874,29 @@ def _embedded_language_rank(track: SubtitleTrack) -> int:
     return 1
 
 
-def read_embedded_subtitles(video_path: Path | str) -> list[SubtitleTrack]:
-    """读取容器内嵌文本字幕（MKV / WebM），转成统一的 ``SubtitleTrack``。
+def read_embedded_subtitles(
+    video_path: Path | str,
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> list[SubtitleTrack]:
+    """读取容器内嵌字幕（MKV / WebM），转成统一的 ``SubtitleTrack``。
 
-    返回所有内嵌字幕轨（含无法显示的图形字幕占位，``ok`` 为 False）；
-    可用轨道按「简体中文优先 → 非强制 → 默认轨 → 轨号」排序。
+    文本字幕直接整理成 ``cues``；PGS 图形字幕交给 ``read_embedded_pgs_cues``
+    解码成 ``image_cues``，与外挂 ``.sup`` 走同一套渲染。返回所有内嵌字幕轨
+    （含无法显示的图形字幕占位，``ok`` 为 False）；可用轨道按「简体中文优先
+    → 非强制 → 默认轨 → 轨号」排序。
+
+    ``should_cancel`` 供播放页后台扫描调用，切集 / 关闭时可尽早停止读取大文件。
     """
     path = Path(video_path)
     try:
-        raws = embed.read_subtitles(path)
+        raws = embed.read_subtitles(path, should_cancel=should_cancel)
     except Exception:  # noqa: BLE001 - 容器解析异常不能影响播放
         return []
     tracks: list[SubtitleTrack] = []
     for raw in raws:
+        if should_cancel is not None and should_cancel():
+            return []
         common = {
             "path": path,
             "kind": raw.kind or raw.codec.lower() or "embedded",
@@ -855,6 +910,18 @@ def read_embedded_subtitles(video_path: Path | str) -> list[SubtitleTrack]:
         }
         if raw.error:
             tracks.append(SubtitleTrack(error=raw.error, **common))
+            continue
+        if raw.kind == "pgs":
+            try:
+                image_cues = read_embedded_pgs_cues(raw.image_blocks)
+            except Exception as exc:  # noqa: BLE001 - 坏 PGS 轨不能把播放器带崩
+                image_cues = []
+            if not image_cues:
+                tracks.append(
+                    SubtitleTrack(error="内嵌 PGS 字幕里没有可显示的画面。", **common)
+                )
+            else:
+                tracks.append(SubtitleTrack(image_cues=image_cues, **common))
             continue
         cues: list[SubtitleCue] = []
         for event in raw.events:

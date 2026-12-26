@@ -181,7 +181,7 @@ class TestLogDir(TempAppData):
 class TestUiScale(TempAppData):
     def test_presets(self) -> None:
         self.assertEqual(config_mod.UI_SCALE_DEFAULT, 100)
-        self.assertEqual(config_mod.UI_SCALES, (100, 125, 150, 175, 200, 250, 300))
+        self.assertEqual(config_mod.UI_SCALES, (100, 115, 130, 145, 160))
 
     def test_normalize_keeps_supported(self) -> None:
         for percent in config_mod.UI_SCALES:
@@ -189,24 +189,23 @@ class TestUiScale(TempAppData):
             self.assertEqual(config_mod.normalize_ui_scale(str(percent)), percent)
 
     def test_normalize_snaps_nearest_and_bad_values_fall_back(self) -> None:
-        self.assertEqual(config_mod.normalize_ui_scale(130), 125)
-        self.assertEqual(config_mod.normalize_ui_scale(137), 125)
-        self.assertEqual(config_mod.normalize_ui_scale(138), 150)
-        self.assertEqual(config_mod.normalize_ui_scale(290), 300)
-        self.assertEqual(config_mod.normalize_ui_scale(999), 300)
+        self.assertEqual(config_mod.normalize_ui_scale(110), 115)
+        self.assertEqual(config_mod.normalize_ui_scale(122), 115)
+        self.assertEqual(config_mod.normalize_ui_scale(123), 130)
+        self.assertEqual(config_mod.normalize_ui_scale(150), 145)
+        self.assertEqual(config_mod.normalize_ui_scale(155), 160)
+        self.assertEqual(config_mod.normalize_ui_scale(999), 160)
         self.assertEqual(config_mod.normalize_ui_scale(10), 100)
         for bad in (None, "", "abc", [], 1.5j):
             self.assertEqual(config_mod.normalize_ui_scale(bad), 100)
 
     def test_scale_factor_text(self) -> None:
         self.assertEqual(config_mod.ui_scale_factor(100), "1")
-        self.assertEqual(config_mod.ui_scale_factor(125), "1.25")
-        self.assertEqual(config_mod.ui_scale_factor(150), "1.5")
-        self.assertEqual(config_mod.ui_scale_factor(175), "1.75")
-        self.assertEqual(config_mod.ui_scale_factor(200), "2")
-        self.assertEqual(config_mod.ui_scale_factor(250), "2.5")
-        self.assertEqual(config_mod.ui_scale_factor(300), "3")
-        self.assertEqual(config_mod.ui_scale_factor(149), "1.5")
+        self.assertEqual(config_mod.ui_scale_factor(115), "1.15")
+        self.assertEqual(config_mod.ui_scale_factor(130), "1.3")
+        self.assertEqual(config_mod.ui_scale_factor(145), "1.45")
+        self.assertEqual(config_mod.ui_scale_factor(160), "1.6")
+        self.assertEqual(config_mod.ui_scale_factor(149), "1.45")
 
     def test_config_roundtrip_and_default(self) -> None:
         cfg = config_mod.Config()
@@ -217,12 +216,12 @@ class TestUiScale(TempAppData):
         self.assertTrue(cfg.player_resume_episode)
         self.assertTrue(cfg.player_save_history)
         self.assertEqual(cfg.player_history_limit, 100)
-        cfg.ui_scale = 175
+        cfg.ui_scale = 145
         cfg.save()
         data = json.loads(config_mod.config_path().read_text(encoding="utf-8"))
-        self.assertEqual(data["ui_scale"], 175)
+        self.assertEqual(data["ui_scale"], 145)
         self.assertTrue(data["player_resume_episode"])
-        self.assertEqual(config_mod.Config.load().ui_scale, 175)
+        self.assertEqual(config_mod.Config.load().ui_scale, 145)
 
         # 两个续播开关都能关掉并持久化（默认都为开启）
         cfg.player_resume_last = False

@@ -104,34 +104,12 @@ class RenameView(QWidget):
         paths_layout.addWidget(sub_col, 1)
         paths_layout.addWidget(video_col, 1)
 
-        # --- 抬头：标题 + 指标条 ---
-        title = QLabel("字幕文件批量重命名", self)
-        title.setProperty("role", "title")
-        title.setFont(theme.ui_font(25, 600, spacing=0.3))
-        lede = QLabel(
-            "字幕目录 + 视频目录，先内置规则预配，存疑项再交给在线模型仲裁。", self
-        )
-        lede.setProperty("role", "lede")
-        lede.setFont(theme.ui_font(12))
-        lede.setContentsMargins(0, 6, 0, 0)
-
-        title_block = QVBoxLayout()
-        title_block.setContentsMargins(0, 0, 0, 0)
-        title_block.setSpacing(0)
-        title_block.addWidget(title)
-        title_block.addWidget(lede)
-        title_block.addStretch(1)
-
+        # --- 指标条：紧凑样式，嵌入动作条中间 ---
         self.metrics = MetricStrip(
             [("subs", "字幕"), ("videos", "视频"), ("paired", "已配"), ("pending", "待定")],
             self,
+            compact=True,
         )
-
-        head = QHBoxLayout()
-        head.setContentsMargins(0, 0, 0, 0)
-        head.setSpacing(18)
-        head.addLayout(title_block, 1)
-        head.addWidget(self.metrics, 0, Qt.AlignmentFlag.AlignTop)
 
         # --- 动作条 ---
         self.recursive = QCheckBox("含子目录", self)
@@ -164,6 +142,8 @@ class RenameView(QWidget):
         bar.addSpacing(6)
         bar.addWidget(self.scan_btn)
         bar.addWidget(self.ai_btn)
+        bar.addStretch(1)
+        bar.addWidget(self.metrics, 0, Qt.AlignmentFlag.AlignVCenter)
         bar.addStretch(1)
         bar.addWidget(self.undo_btn)
         bar.addWidget(self.apply_btn)
@@ -258,8 +238,6 @@ class RenameView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(0)
-        layout.addLayout(head)
-        layout.addSpacing(14)
         layout.addWidget(paths_card)
         layout.addSpacing(12)
         layout.addLayout(bar)

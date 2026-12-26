@@ -37,7 +37,7 @@ from . import theme
 from .console import ConsoleWidget
 from .subsearch_dialog import open_dialog
 from .task import Task
-from .widgets import page_header, set_variant
+from .widgets import set_variant
 
 COLUMNS = ("集号", "视频文件", "内嵌字幕", "外挂字幕", "结论")
 # 第一列要留出折叠三角的位置，比纯文字宽度多给 20px
@@ -240,12 +240,6 @@ class SubcheckView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(8)
-        layout.addWidget(
-            page_header(
-                "MKV剧集字幕检查",
-                "扫描目录，整理每个视频有没有字幕（内嵌 / 外挂），缺的可在线搜来补齐。",
-            )
-        )
         layout.addLayout(grid)
         layout.addLayout(bar)
         layout.addLayout(view_bar)

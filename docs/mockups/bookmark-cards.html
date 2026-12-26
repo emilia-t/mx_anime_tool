@@ -1,0 +1,929 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>书签管理 · 竖向卡片方案预览（4 选 1）</title>
+<style>
+*,*::before,*::after{box-sizing:border-box}
+html[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#0A0F15;--top:#0D131B;--panel:#121A23;--panel2:#0F161E;--raised:#172230;--input:#090E14;
+  --line:#1F2C3A;--line2:#2A3B4D;--card-line:#223141;
+  --text:#E8F0F6;--text2:#C4D1DD;--muted:#8597AA;--faint:#6C8094;
+  --teal:#46D3B6;--teal-ink:#04231E;--teal-soft:rgba(70,211,182,.16);--teal-line:rgba(70,211,182,.45);--teal-text:#6FE6CF;
+  --amber:#F2B65A;--amber-soft:rgba(242,182,90,.16);--amber-line:rgba(242,182,90,.45);--amber-text:#F6C271;
+  --blue:#7FB0FF;--red:#FF8585;--red-soft:rgba(255,133,133,.12);
+  --shadow:0 16px 36px rgba(0,0,0,.44);
+  --page-grad:radial-gradient(900px 420px at 8% -8%,rgba(70,211,182,.08),transparent 62%),radial-gradient(820px 460px at 96% -12%,rgba(127,176,255,.07),transparent 62%);
+}
+html[data-theme="light"]{
+  color-scheme:light;
+  --bg:#EEF2F6;--top:#F8FAFC;--panel:#FFFFFF;--panel2:#F4F7FA;--raised:#E9EFF4;--input:#FFFFFF;
+  --line:#DCE5ED;--line2:#C6D3DF;--card-line:#D6E0E9;
+  --text:#14212E;--text2:#2F4254;--muted:#586C7E;--faint:#718498;
+  --teal:#0A7869;--teal-ink:#FFFFFF;--teal-soft:rgba(10,120,105,.10);--teal-line:rgba(10,120,105,.34);--teal-text:#0A6B5E;
+  --amber:#9A5B06;--amber-soft:rgba(154,91,6,.10);--amber-line:rgba(154,91,6,.34);--amber-text:#955A08;
+  --blue:#2563B8;--red:#C23B33;--red-soft:rgba(194,59,51,.10);
+  --shadow:0 16px 32px rgba(23,46,68,.14);
+  --page-grad:none;
+}
+html{font-size:16px}
+body{
+  margin:0;background:var(--bg);background-image:var(--page-grad);color:var(--text);
+  font-family:"Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Segoe UI",system-ui,sans-serif;
+  font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased;
+}
+button{font-family:inherit}
+:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.mono{font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;font-variant-numeric:tabular-nums}
+
+.preview-bar{
+  display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+  padding:8px 28px;background:var(--top);border-bottom:1px solid var(--line);
+  font-size:11.5px;color:var(--faint);letter-spacing:.02em;
+}
+.preview-bar b{color:var(--text2);font-weight:600}
+.topnav{
+  position:sticky;top:0;z-index:40;
+  background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+  border-bottom:1px solid var(--line);
+}
+.topnav .inner{max-width:1280px;margin:0 auto;padding:9px 28px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.topnav a{
+  padding:6px 11px;border-radius:8px;font-size:12.5px;font-weight:600;color:var(--muted);
+  text-decoration:none;border:1px solid transparent;white-space:nowrap;
+}
+.topnav a:hover{color:var(--text);background:var(--panel);border-color:var(--card-line)}
+.topnav .spacer{flex:1}
+.seg{display:inline-flex;align-items:center;gap:2px;padding:3px;border-radius:10px;background:var(--panel2);border:1px solid var(--line)}
+.seg button{
+  appearance:none;border:0;background:transparent;color:var(--muted);height:28px;padding:0 11px;border-radius:7px;
+  font-size:12px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;
+  transition:background .16s,color .16s,box-shadow .16s;
+}
+.seg button:hover{color:var(--text)}
+.seg button.on{background:var(--raised);color:var(--text);box-shadow:inset 0 0 0 1px var(--line2)}
+.seg button svg{width:12px;height:12px;flex:none}
+.shell{max-width:1280px;margin:0 auto;padding:26px 28px 80px}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.eyebrow{font-size:11px;letter-spacing:1.6px;text-transform:uppercase;color:var(--teal);font-weight:700}
+.page-head h1{margin:5px 0 6px;font-size:27px;font-weight:700;letter-spacing:-.2px;color:var(--text);line-height:1.2}
+.page-head .sub{margin:0;font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.page-head .sub .sep{margin:0 6px;color:var(--faint)}
+.page-head .sub b{color:var(--text2);font-weight:600}
+.bm-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:18px}
+.search{position:relative;flex:1 1 280px;min-width:200px}
+.search > svg{position:absolute;left:10px;top:50%;transform:translateY(-50%);width:14px;height:14px;color:var(--faint);pointer-events:none}
+.search input{
+  width:100%;height:34px;padding:0 12px 0 31px;border-radius:9px;border:1px solid var(--line);
+  background:var(--input);color:var(--text);font:12.5px inherit;outline:none;transition:border-color .16s,box-shadow .16s;
+}
+.search input::placeholder{color:var(--faint)}
+.search input:focus{border-color:var(--teal);box-shadow:0 0 0 3px var(--teal-soft)}
+.bm-select{
+  -webkit-appearance:none;appearance:none;height:34px;min-width:126px;padding:0 28px 0 11px;border-radius:9px;
+  border:1px solid var(--line);background-color:var(--panel2);color:var(--text2);font:12.5px inherit;cursor:pointer;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238597AA' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 9px center;
+}
+.bm-select:hover{border-color:var(--line2)}
+.bm-btn{
+  height:34px;padding:0 12px;border-radius:9px;border:1px solid var(--line);background:transparent;
+  color:var(--muted);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;
+  transition:background .16s,color .16s,border-color .16s;
+}
+.bm-btn:hover{background:var(--raised);color:var(--text);border-color:var(--line2)}
+
+.list-bar{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  margin-top:16px;padding-top:14px;border-top:1px solid var(--line);
+}
+.sort-ctl{display:inline-flex;align-items:center;gap:9px;flex-wrap:wrap}
+.sort-cap{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.02em}
+.sort-cap svg{width:13px;height:13px;color:var(--faint)}
+.seg.sort button.on{background:var(--teal-soft);color:var(--teal-text);box-shadow:inset 0 0 0 1px var(--teal-line)}
+.list-meta{font-size:11.5px;color:var(--faint);font-variant-numeric:tabular-nums}
+.list-meta b{color:var(--text2);font-weight:600}
+
+.scheme{margin-top:36px;padding-top:28px;border-top:1px solid var(--line);scroll-margin-top:62px}
+.scheme:first-of-type{border-top:0;padding-top:20px}
+.scheme-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+.scheme-tag{
+  display:inline-flex;align-items:center;height:22px;padding:0 9px;border-radius:6px;font-size:11px;font-weight:700;
+  letter-spacing:.08em;background:var(--raised);border:1px solid var(--line);color:var(--text2);
+}
+.scheme-head h2{margin:0;font-size:17px;font-weight:600;color:var(--text);display:inline-flex;align-items:baseline;gap:8px}
+.scheme-head h2 small{font-size:11px;font-weight:500;letter-spacing:.08em;color:var(--faint);text-transform:uppercase}
+.scheme-head .rec{
+  display:inline-flex;align-items:center;height:22px;padding:0 9px;border-radius:6px;font-size:11px;font-weight:600;
+  background:var(--teal-soft);border:1px solid var(--teal-line);color:var(--teal-text);
+}
+.scheme-head .spec{margin-left:auto;font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
+.scheme-desc{flex-basis:100%;margin:0;font-size:12.5px;line-height:1.7;color:var(--muted);max-width:920px}
+.scheme-desc b{color:var(--text2);font-weight:600}
+
+.waterfall{display:flex;align-items:flex-start;gap:14px;margin-top:16px;min-height:120px}
+.wf-col{flex:1;min-width:0;display:flex;flex-direction:column;gap:14px}
+.wf-empty{
+  flex:1;padding:30px 18px;border:1px dashed var(--line2);border-radius:12px;text-align:center;
+  font-size:12.5px;color:var(--muted);background:var(--panel2);
+}
+
+.tagchip{
+  display:inline-flex;align-items:center;height:21px;padding:0 8px;border-radius:7px;
+  font-size:10.5px;font-weight:700;line-height:1;white-space:nowrap;
+}
+.acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.act{
+  display:inline-flex;align-items:center;justify-content:center;height:25px;padding:0 9px;border-radius:7px;
+  border:1px solid transparent;background:transparent;color:var(--muted);font-size:11px;font-weight:600;
+  cursor:pointer;white-space:nowrap;transition:background .16s,color .16s,filter .16s;
+}
+.act:hover{background:var(--raised);color:var(--text)}
+.act.primary{background:var(--teal);border-color:var(--teal);color:var(--teal-ink)}
+.act.primary:hover{filter:brightness(1.08);background:var(--teal);color:var(--teal-ink)}
+.act.danger:hover{background:var(--red-soft);color:var(--red)}
+/* 方案 A：票根卡 */
+.card-a{
+  position:relative;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--card-line);
+  border-radius:14px;overflow:hidden;cursor:pointer;
+  transition:transform .22s ease,border-color .22s ease,box-shadow .22s ease;
+}
+.card-a:hover{transform:translateY(-3px);border-color:var(--pc-line);box-shadow:var(--shadow)}
+.tk-band{height:6px;flex:none;background:var(--pc)}
+.tk-body{padding:11px 16px 15px;display:flex;flex-direction:column}
+.tk-head{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:9.5px;letter-spacing:.13em;color:var(--faint);font-variant-numeric:tabular-nums;
+}
+.tk-kind{font-weight:700;color:var(--text2)}
+.tk-anime{
+  margin:8px 0 0;font-size:15px;font-weight:600;line-height:1.38;color:var(--text);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.tk-meta{margin:2px 0 0;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tk-time{display:flex;align-items:center;gap:9px;margin-top:11px}
+.tk-time-ico{width:27px;height:27px;flex:none;border-radius:50%;display:grid;place-items:center;background:var(--pc);color:var(--pc-ink)}
+.tk-time-ico svg{width:11px;height:11px;margin-left:1px}
+.tk-time-txt{
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:31px;font-weight:700;line-height:1;letter-spacing:-.02em;color:var(--text);
+  font-variant-numeric:tabular-nums;white-space:nowrap;
+}
+.tk-tags{display:flex;flex-wrap:wrap;gap:5px;margin-top:12px}
+.tk-note{
+  margin:10px 0 0;font-size:12.5px;line-height:1.65;color:var(--text2);
+  display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;
+}
+.tk-perf{position:relative;height:0;border-top:1.5px dashed var(--line2);margin:15px 0 0}
+.tk-perf .notch{
+  position:absolute;top:-9px;width:16px;height:16px;border-radius:50%;
+  background:var(--bg);box-shadow:inset 0 0 0 1px var(--card-line);
+}
+.tk-perf .notch.l{left:-9px}
+.tk-perf .notch.r{right:-9px}
+.tk-stub{padding:11px 16px 13px;background:var(--pc-soft);display:flex;flex-direction:column;gap:9px}
+.tk-stub-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)}
+.tk-group{font-weight:600;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tk-stub-date{
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:10px;letter-spacing:.02em;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums;
+}
+/* 方案 B：色脊卡 */
+.card-b{
+  position:relative;display:flex;background:var(--panel);border:1px solid var(--card-line);border-radius:14px;
+  overflow:hidden;cursor:pointer;transition:transform .22s ease,border-color .22s ease,box-shadow .22s ease;
+}
+.card-b:hover{transform:translateY(-3px);border-color:var(--teal-line);box-shadow:var(--shadow)}
+.b-spine{
+  flex:0 0 5px;width:5px;background:var(--pc);
+  background-image:linear-gradient(180deg,rgba(255,255,255,.34),rgba(255,255,255,0) 26%);
+}
+.b-body{flex:1;min-width:0;display:flex;flex-direction:column;padding:12px 14px 12px 16px}
+.b-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.b-date{
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:10px;color:var(--faint);white-space:nowrap;font-variant-numeric:tabular-nums;
+}
+.b-anime{
+  margin:10px 0 0;font-size:15px;font-weight:600;line-height:1.4;color:var(--text);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.b-meta{margin:2px 0 0;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.b-time{
+  display:flex;align-items:center;gap:8px;width:100%;margin-top:11px;padding:8px 10px;border-radius:9px;
+  background:var(--pc-soft);border:1px solid var(--pc-line);color:var(--text);cursor:pointer;text-align:left;
+  transition:filter .16s ease;
+}
+.b-time:hover{filter:brightness(1.06)}
+.b-time-ico{width:20px;height:20px;flex:none;border-radius:50%;display:grid;place-items:center;background:var(--pc);color:var(--pc-ink)}
+.b-time-ico svg{width:9px;height:9px;margin-left:1px}
+.b-time b{
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:20px;font-weight:700;letter-spacing:-.01em;line-height:1.1;font-variant-numeric:tabular-nums;white-space:nowrap;
+}
+.b-time-go{margin-left:auto;font-size:11px;font-weight:600;color:var(--muted);white-space:nowrap}
+.b-note{
+  margin:10px 0 0;font-size:12.5px;line-height:1.65;color:var(--text2);
+  display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;
+}
+.b-tags{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px}
+.b-tags:empty{display:none}
+.b-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  margin-top:12px;padding-top:10px;border-top:1px solid var(--line);
+}
+.b-group{font-size:11px;color:var(--muted);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:46%}
+
+/* 方案 C：胶片卡（固定深墨） */
+.card-c{
+  --text:#ECF4FA;--text2:#C6D5E1;--muted:#8B9FB2;--faint:#66798C;
+  --line:rgba(255,255,255,.09);--line2:rgba(255,255,255,.16);--card-line:rgba(255,255,255,.10);
+  --raised:rgba(255,255,255,.08);--teal:#46D3B6;--teal-ink:#04231E;--teal-soft:rgba(70,211,182,.14);
+  --teal-line:rgba(70,211,182,.5);--teal-text:#6FE6CF;--red:#FF8585;--red-soft:rgba(255,133,133,.12);
+  position:relative;background:#0B131B;border:1px solid rgba(255,255,255,.10);border-radius:14px;overflow:hidden;
+  cursor:pointer;transition:transform .22s ease,border-color .22s ease,box-shadow .22s ease;
+}
+.card-c::before{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background:radial-gradient(120% 80% at 50% 0%,rgba(70,211,182,.10),transparent 60%);
+}
+.card-c:hover{transform:translateY(-3px);border-color:rgba(70,211,182,.55);box-shadow:0 20px 44px rgba(0,0,0,.55)}
+.c-rail{position:absolute;top:0;bottom:0;width:11px;z-index:1;background-color:#060B10}
+.c-rail.l{left:0;border-right:1px solid rgba(255,255,255,.06)}
+.c-rail.r{right:0;border-left:1px solid rgba(255,255,255,.06)}
+.c-rail::before{
+  content:"";position:absolute;inset:0;
+  background-image:radial-gradient(circle at 5.5px 7px,rgba(232,240,246,.24) 0 2px,transparent 2.4px);
+  background-size:11px 16px;background-repeat:repeat-y;background-position:0 4px;
+}
+.c-body{position:relative;z-index:2;padding:14px 20px 13px}
+.c-top{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:9.5px;letter-spacing:.13em;color:var(--faint);font-variant-numeric:tabular-nums;
+}
+.c-epcode{font-weight:700;color:var(--amber-text)}
+.c-anime{margin:9px 0 0;font-size:15px;font-weight:700;line-height:1.38;color:#F2F8FC;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.c-meta{margin:2px 0 0;font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-time-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:13px}
+.c-time-txt{
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:29px;font-weight:700;line-height:1;letter-spacing:-.02em;color:#F5FAFF;font-variant-numeric:tabular-nums;white-space:nowrap;
+}
+.c-play{
+  display:inline-flex;align-items:center;gap:4px;height:25px;padding:0 9px;border-radius:7px;
+  border:1px solid var(--teal-line);background:var(--teal-soft);color:var(--teal-text);
+  font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;
+}
+.c-ruler{position:relative;height:4px;margin-top:15px;border-radius:99px;background:rgba(255,255,255,.11)}
+.c-fill{position:absolute;left:0;top:0;bottom:0;border-radius:99px;background:linear-gradient(90deg,#2B9E8A,#46D3B6)}
+.c-dot{
+  position:absolute;top:50%;width:10px;height:10px;border-radius:50%;transform:translate(-50%,-50%);
+  background:#EFFFFB;border:2px solid #46D3B6;box-shadow:0 0 0 3px rgba(70,211,182,.20);
+}
+.c-ruler-meta{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:7px;
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:9.5px;letter-spacing:.03em;color:var(--faint);font-variant-numeric:tabular-nums;
+}
+.c-tags{display:flex;flex-wrap:wrap;gap:5px;margin-top:12px}
+.c-tag{
+  display:inline-flex;align-items:center;gap:5px;height:21px;padding:0 8px;border-radius:6px;
+  border:1px solid var(--tc-line);background:var(--tc-bg);color:#E6F0F8;font-size:10.5px;font-weight:600;white-space:nowrap;
+}
+.c-tag i{width:6px;height:6px;border-radius:50%;flex:none}
+.c-note{
+  margin:10px 0 0;font-size:12.5px;line-height:1.65;color:#B9C9D7;
+  display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;
+}
+.c-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  margin-top:13px;padding-top:10px;border-top:1px solid var(--line);
+}
+.c-date{
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:10px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.card-c .act{color:var(--muted)}
+.card-c .act:hover{background:var(--raised);color:var(--text)}
+.card-c .act.primary{background:var(--teal);border-color:var(--teal);color:var(--teal-ink)}
+.card-c .act.danger:hover{background:var(--red-soft);color:var(--red)}
+/* 方案 D：索引卡 */
+.card-d{
+  position:relative;background:var(--panel);border:1px solid var(--card-line);border-radius:8px;
+  overflow:hidden;cursor:pointer;transition:transform .22s ease,border-color .22s ease,box-shadow .22s ease;
+}
+.card-d:hover{transform:translateY(-2px);border-color:var(--teal-line);box-shadow:var(--shadow)}
+.d-body{padding:12px 15px 13px;display:flex;flex-direction:column}
+.d-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.d-primary{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:600;color:var(--text2);white-space:nowrap}
+.d-primary i{width:7px;height:7px;border-radius:50%;flex:none}
+.d-no{
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:9.5px;letter-spacing:.06em;color:var(--faint);white-space:nowrap;font-variant-numeric:tabular-nums;
+}
+.d-rule{border-top:1px solid var(--line);margin:9px 0 11px}
+.d-ep{margin:0;font-size:16px;font-weight:700;line-height:1.32;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.d-anime{margin:3px 0 0;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.d-time-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:11px}
+.d-time{
+  display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border-radius:6px;
+  border:1px solid var(--teal-line);background:var(--teal-soft);color:var(--teal-text);
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;
+  font-size:12.5px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer;
+}
+.d-play{font-size:8px;line-height:1}
+.d-dur{font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
+.d-note{
+  margin:11px 0 0;padding-left:10px;border-left:2px solid var(--pc);
+  font-size:12.5px;line-height:1.65;color:var(--text2);
+  display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;
+}
+.d-tags{display:flex;flex-wrap:wrap;gap:4px 11px;margin-top:11px}
+.d-tag{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:500;color:var(--text2);white-space:nowrap}
+.d-tag i{width:6px;height:6px;border-radius:50%;flex:none}
+.d-tags:empty{display:none}
+.d-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  margin-top:12px;padding-top:10px;border-top:1px solid var(--line);
+}
+.d-group{font-size:11px;font-weight:600;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:48%}
+
+/* ---------- 对比表 ---------- */
+.compare{margin-top:44px;padding-top:30px;border-top:1px solid var(--line)}
+.compare h2{margin:0 0 14px;font-size:17px;font-weight:600;color:var(--text)}
+.tr{
+  display:grid;grid-template-columns:108px 1.25fr 1fr 1.3fr;gap:14px;align-items:center;
+  padding:11px 16px;font-size:12.5px;color:var(--text2);border-top:1px solid var(--line);
+}
+.tr:first-child{border-top:0}
+.tr.th{background:var(--panel2);color:var(--faint);font-size:11px;font-weight:600;letter-spacing:.05em;border-radius:10px 10px 0 0}
+.table{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel)}
+.tr .nm{font-weight:600;color:var(--text);white-space:nowrap}
+.mix{margin:12px 0 0;font-size:12.5px;line-height:1.75;color:var(--muted);max-width:960px}
+.mix b{color:var(--text2);font-weight:600}
+
+/* ---------- 规范 / 假设 ---------- */
+.spec-sec{margin-top:40px;padding-top:28px;border-top:1px solid var(--line)}
+.spec-sec h2{margin:0 0 6px;font-size:17px;font-weight:600;color:var(--text)}
+.spec-sec .lead{margin:0 0 16px;font-size:12.5px;color:var(--muted);line-height:1.7;max-width:920px}
+.spec-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.spec-card{padding:14px 16px;background:var(--panel);border:1px solid var(--card-line);border-radius:12px}
+.spec-card h3{margin:0 0 9px;font-size:12px;font-weight:700;color:var(--text);letter-spacing:.03em;display:flex;align-items:center;gap:7px}
+.spec-card h3 i{width:7px;height:7px;border-radius:2px;background:var(--teal);flex:none}
+.spec-card ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px}
+.spec-card li{font-size:11.5px;line-height:1.65;color:var(--muted)}
+.spec-card li b{color:var(--text2);font-weight:600}
+.spec-card code{
+  font-family:ui-monospace,"Cascadia Mono",Consolas,"Courier New",monospace;font-size:10.5px;
+  padding:1px 5px;border-radius:5px;background:var(--panel2);border:1px solid var(--line);color:var(--text2);
+}
+.assume{margin:14px 0 0;padding:13px 16px;border:1px dashed var(--line2);border-radius:12px;background:var(--panel2)}
+.assume h3{margin:0 0 7px;font-size:11.5px;font-weight:700;color:var(--amber-text);letter-spacing:.04em}
+.assume ul{margin:0;padding-left:16px;display:flex;flex-direction:column;gap:5px}
+.assume li{font-size:11.5px;line-height:1.7;color:var(--muted)}
+.assume li b{color:var(--text2);font-weight:600}
+
+.page-foot{
+  display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:36px;padding-top:16px;
+  border-top:1px solid var(--line);font-size:11.5px;color:var(--faint);
+}
+
+@media (max-width:1000px){
+  .spec-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (max-width:720px){
+  .shell{padding:20px 16px 60px}
+  .topnav .inner{padding:8px 16px}
+  .preview-bar{padding:8px 16px}
+  .spec-grid{grid-template-columns:minmax(0,1fr)}
+  .tr{grid-template-columns:92px 1fr;row-gap:2px}
+  .tr > *:nth-child(n+3){display:none}
+}
+@media (prefers-reduced-motion:reduce){
+  *{transition:none!important}
+}
+</style>
+</head>
+<body>
+<div class="preview-bar">
+  <span><b>设计预览</b> · 书签管理 · 竖向卡片方案（4 选 1）</span>
+  <span>演示样例数据 · 仅示意，未改动应用代码</span>
+</div>
+
+<nav class="topnav" aria-label="方案导航">
+  <div class="inner">
+    <a href="#s-a">A 票根卡</a>
+    <a href="#s-b">B 色脊卡</a>
+    <a href="#s-c">C 胶片卡</a>
+    <a href="#s-d">D 索引卡</a>
+    <a href="#compare">四套怎么选</a>
+    <a href="#spec">规范与假设</a>
+    <span class="spacer"></span>
+    <div class="seg" role="group" aria-label="主题">
+      <button type="button" class="on" data-set-theme="dark">夜航</button>
+      <button type="button" data-set-theme="light">白昼</button>
+    </div>
+  </div>
+</nav>
+
+<main class="shell">
+  <header class="page-head">
+    <div>
+      <div class="eyebrow">BOOKMARKS · 书签管理</div>
+      <h1>书签管理</h1>
+      <p class="sub">共 <b>10</b> 个书签<span class="sep">·</span>10 部动漫<span class="sep">·</span>4 个分组<span class="sep">·</span>按添加时间铺成竖向瀑布流</p>
+    </div>
+  </header>
+
+  <div class="bm-toolbar">
+    <label class="search">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>
+      <input id="bm-search" type="text" placeholder="搜索动漫 / 季 / 集数 / 标签 / 分组 / 备注 / 时间点…" aria-label="搜索书签">
+    </label>
+    <select class="bm-select" id="bm-tag" aria-label="标签筛选"><option value="">全部标签</option></select>
+    <select class="bm-select" id="bm-group" aria-label="分组筛选"><option value="">全部分组</option></select>
+    <button type="button" class="bm-btn">分组管理</button>
+    <button type="button" class="bm-btn">标签管理</button>
+  </div>
+
+  <div class="list-bar">
+    <div class="sort-ctl">
+      <span class="sort-cap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16M3 8l4-4 4 4M17 20V4M13 16l4 4 4-4"/></svg>
+        按添加时间
+      </span>
+      <div class="seg sort" role="group" aria-label="排序方式">
+        <button type="button" class="on" data-sort="desc">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+          新 → 旧
+        </button>
+        <button type="button" data-sort="asc">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+          旧 → 新
+        </button>
+      </div>
+    </div>
+    <span class="list-meta">当前匹配 <b data-count>10</b> / 10 个书签 · 排序依据 created_at</span>
+  </div>
+
+  <section class="scheme" id="s-a">
+    <div class="scheme-head">
+      <span class="scheme-tag">方案 A</span>
+      <h2>票根卡<small>Ticket Stub</small></h2>
+      <span class="spec">宽 265–292px · 圆角 14px · 主色来自主标签</span>
+      <p class="scheme-desc">把一条书签做成<b>撕下来的放映票根</b>：顶部主标签色条、超大等宽时间码、中间虚线齿孔与两侧半圆缺口、底部撕票联放分组和操作。视觉记忆点最强，像一张收藏票。</p>
+    </div>
+    <div class="waterfall" id="wf-a"></div>
+  </section>
+
+  <section class="scheme" id="s-b">
+    <div class="scheme-head">
+      <span class="scheme-tag">方案 B</span>
+      <h2>色脊卡<small>Color Spine</small></h2>
+      <span class="rec">推荐 · 日常默认</span>
+      <span class="spec">宽 265–292px · 圆角 14px · 左侧 5px 色脊</span>
+      <p class="scheme-desc">主标签色作为<b>左侧书脊</b>，时间码放进同色系浅底票根块并带「跳转到此」，备注与标签按阅读顺序自上而下排列。四套里最规整、扫读最快。</p>
+    </div>
+    <div class="waterfall" id="wf-b"></div>
+  </section>
+
+  <section class="scheme" id="s-c">
+    <div class="scheme-head">
+      <span class="scheme-tag">方案 C</span>
+      <h2>胶片卡<small>Film Frame</small></h2>
+      <span class="spec">宽 265–292px · 固定深墨 #0B131B · 两侧齿孔导轨</span>
+      <p class="scheme-desc">固定深墨底色的<b>胶片帧</b>，两侧齿孔导轨，时间码下方是一条片长进度尺，直观看书签落在整集的哪个位置。氛围最强，适合夜航模式与「高燃 / 名场面」类书签。</p>
+    </div>
+    <div class="waterfall" id="wf-c"></div>
+  </section>
+
+  <section class="scheme" id="s-d">
+    <div class="scheme-head">
+      <span class="scheme-tag">方案 D</span>
+      <h2>索引卡<small>Index Card</small></h2>
+      <span class="spec">宽 265–292px · 圆角 8px · 细线 + 圆点标签</span>
+      <p class="scheme-desc">去掉大色块与厚重胶囊，用<b>细线、等宽编号、圆点标签</b>做档案感排版，备注以主标签色竖线引用。信息密度最高、卡片最矮，适合书签很多、备注很长的用户。</p>
+    </div>
+    <div class="waterfall" id="wf-d"></div>
+  </section>
+
+  <section class="compare" id="compare">
+    <h2>四套方案怎么选</h2>
+    <div class="table">
+      <div class="tr th"><span>方案</span><span>视觉特征</span><span>信息密度 / 扫读</span><span>最适合</span></div>
+      <div class="tr"><span class="nm">A 票根卡</span><span>顶部色条 + 虚线齿孔 + 超大时间码</span><span>中等 · 时间码第一眼</span><span>想要最强主题感，把书签当收藏票</span></div>
+      <div class="tr"><span class="nm">B 色脊卡</span><span>左侧色脊 + 浅底时间块 + 实心标签</span><span>均衡 · 扫读最快</span><span>日常默认，书签数量多（推荐）</span></div>
+      <div class="tr"><span class="nm">C 胶片卡</span><span>固定深底 + 齿孔导轨 + 片长进度尺</span><span>中等偏紧 · 氛围优先</span><span>夜间使用，想看时间点落在片长哪里</span></div>
+      <div class="tr"><span class="nm">D 索引卡</span><span>细线分隔 + 等宽编号 + 圆点标签 + 引用备注</span><span>高 · 信息最密、卡片最矮</span><span>备注写得多，喜欢克制的档案风</span></div>
+    </div>
+    <p class="mix">也可以混搭：比如 <b>B 的色脊与时间块 + D 的圆点标签</b>，或 <b>A 的齿孔与超大时间码 + C 的片长进度尺</b>。回复方案字母即可，需要调整的地方（圆角、字号、时间码大小、是否显示进度尺）直接说。</p>
+  </section>
+
+  <section class="spec-sec" id="spec">
+    <h2>设计规范（令牌化）</h2>
+    <p class="lead">全部颜色复用 <code>theme.py</code> 的夜航 / 白昼令牌；卡片主色取书签第一个标签的 <code>primary_color</code>，浅底用 12–13% 透明度，描边用 40–45% 透明度。</p>
+    <div class="spec-grid">
+      <div class="spec-card">
+        <h3><i></i>瀑布流与断点</h3>
+        <ul>
+          <li>列数：<b>≥1040px → 4 列</b>；760–1040 → 3 列；520–760 → 2 列；&lt;520 → 1 列</li>
+          <li>列距 / 卡片间距：<code>14px</code>；卡片最小宽 <code>240px</code></li>
+          <li>填充规则：按排序顺序逐张放入<b>当前最矮列</b>，保证从左到右、从上到下继承时间顺序</li>
+          <li>视口宽度：页面内容最大 <code>1280px</code>，卡片自然宽约 265–292px</li>
+        </ul>
+      </div>
+      <div class="spec-card">
+        <h3><i></i>排序控件（列表左上角）</h3>
+        <ul>
+          <li>位置：工具栏下方、瀑布流左上角；标签「按添加时间」+ 两段按钮</li>
+          <li>按钮：<b>↓ 新 → 旧</b>（默认） / <b>↑ 旧 → 新</b>；激活态 teal 浅底 + 1px 描边</li>
+          <li>排序键：<code>created_at</code> 降序 / 升序；时间相同按 <code>id</code> 倒序</li>
+          <li>切换后重排并回到顶部，选中项保持不变；状态写入配置持久化</li>
+        </ul>
+      </div>
+      <div class="spec-card">
+        <h3><i></i>卡片规格</h3>
+        <ul>
+          <li>圆角：A / B / C <code>14px</code>，D <code>8px</code>；内边距 12–16px</li>
+          <li>标签胶囊：高 <code>21px</code>，圆角 7px，字号 <code>10.5px</code> / 700，底色用标签色并自动取深墨或白字</li>
+          <li>A 齿孔缺口：直径 <code>16px</code> 半圆，粉线 <code>1.5px dashed</code></li>
+          <li>C 齿孔导轨：两侧各 <code>11px</code>，孔距 16px；进度尺高 <code>4px</code>，圆点 10px</li>
+        </ul>
+      </div>
+      <div class="spec-card">
+        <h3><i></i>字阶</h3>
+        <ul>
+          <li>大时间码：A <code>31px</code>、C <code>29px</code>、B <code>20px</code>，等宽 700，字距 -0.02em</li>
+          <li>动漫名：<code>15px</code> / 600，最多 2 行；季 · 集数：12px 弱化</li>
+          <li>备注正文：<code>12.5px</code> / 行高 1.65，A/B/C 最多 3 行、D 最多 4 行</li>
+          <li>元信息 / 编号：10–11.5px；等宽数字统一 <code>tabular-nums</code></li>
+        </ul>
+      </div>
+      <div class="spec-card">
+        <h3><i></i>配色</h3>
+        <ul>
+          <li>卡片底：<code>--panel</code>；描边：<code>--card-line</code>；分隔线：<code>--line</code></li>
+          <li>主色：<code>primary_color</code>（书签第一个标签颜色）；浅底 12–13%，描边 40–45%</li>
+          <li>交互色：跳转按钮 teal；删除 hover 用 red；进度条 teal 渐变</li>
+          <li>C 胶片卡固定深墨 <code>#0B131B</code>，不随主题切换，文字固定浅色</li>
+        </ul>
+      </div>
+      <div class="spec-card">
+        <h3><i></i>交互与状态</h3>
+        <ul>
+          <li>hover：上浮 2–3px + 描边高亮 + 阴影；单击选中（teal 描边），双击跳转播放</li>
+          <li>操作区常驻：跳转 / 编辑 / 删除三个按钮，不做 hover 才出现（触控可达）</li>
+          <li>空状态：虚线框提示「没有匹配的书签」或「还没有书签，按 T 添加」</li>
+          <li>无备注：正文区省略，卡片自然变矮，形成瀑布流错落</li>
+        </ul>
+      </div>
+    </div>
+    <div class="assume">
+      <h3>假设与待确认</h3>
+      <ul>
+        <li>本轮只交付样式预览，<b>未改动应用代码</b>；确认方案后再改 <code>minxi/gui/bookmark_view.py</code>。</li>
+        <li>新视图以「按时间瀑布流 + 标签 / 分组筛选」取代原「按动漫 / 按分组」切换；如仍需按动漫分组可加回为筛选条件。</li>
+        <li>4 列基于约 1280px 内容宽；窄窗口自动降为 3 / 2 / 1 列。</li>
+        <li>预览中的 10 条书签、统计数字均为<b>演示样例</b>，不代表真实书签数据。</li>
+        <li>落地方式（PySide6）：<code>QScrollArea</code> + 自定义瀑布流容器，按最矮列分配卡片；不改 <code>core/bookmarks.py</code> 数据结构。</li>
+      </ul>
+    </div>
+  </section>
+
+  <footer class="page-foot">
+    <span>书签管理 · 竖向卡片方案预览（4 选 1）</span>
+    <span>本内容由 AI 生成，请核实后使用。</span>
+  </footer>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  var TAG_COLORS = {
+    "名场面": "#FFB300",
+    "神作画": "#00BFA5",
+    "高燃战斗": "#FF6B35",
+    "特效爆炸": "#FF3D00",
+    "BGM神插入": "#7C4DFF",
+    "治愈": "#43A047",
+    "剧情反转": "#D81B60",
+    "伏笔回收": "#8E24AA",
+    "泪目": "#42A5F5",
+    "刀": "#C62828",
+    "发糖": "#EC407A",
+    "爆笑": "#FDD835",
+    "颜艺": "#9CCC65",
+    "催泪": "#1E88E5",
+    "值得二刷": "#3949AB",
+    "转场": "#00ACC1",
+    "致郁": "#546E7A",
+    "声优演技": "#5C6BC0"
+  };
+
+  var ITEMS = [
+    { id: 42, ts: 202612270214, created: "12-27 02:14", anime: "葬送的芙莉莲", season: "第一季", ep: "第 07 话", epShort: "EP 07", tc: "00:12:34", pos: 52, dur: "24:00", tags: ["名场面", "神作画"], note: "辛美尔拔剑那一下的作画太干净了，BGM 正好卡在抬头。", group: "高光集" },
+    { id: 41, ts: 202612262348, created: "12-26 23:48", anime: "胆大党", season: "第一季", ep: "第 08 话", epShort: "EP 08", tc: "00:18:02", pos: 74, dur: "24:10", tags: ["高燃战斗", "特效爆炸"], note: "外星人战那一卡的作画帧数明显拉满，暂停看手部张力。", group: "高光集" },
+    { id: 40, ts: 202612242105, created: "12-24 21:05", anime: "孤独摇滚！", season: "第一季", ep: "第 09 话", epShort: "EP 09", tc: "00:15:40", pos: 62, dur: "23:40", tags: ["BGM神插入", "治愈"], note: "学园祭 live 的镜头调度值得逐帧看，鼓点切镜很稳。", group: "" },
+    { id: 39, ts: 202612210132, created: "12-21 01:32", anime: "进击的巨人", season: "最终季", ep: "第 27 话", epShort: "EP 27", tc: "00:21:15", pos: 85, dur: "24:00", tags: ["剧情反转", "伏笔回收"], note: "开头倒叙和二刷才对上的伏笔，第一遍完全没注意。", group: "二刷" },
+    { id: 38, ts: 202612140047, created: "12-14 00:47", anime: "赛博朋克：边缘行者", season: "第一季", ep: "第 06 话", epShort: "EP 06", tc: "00:09:26", pos: 38, dur: "24:30", tags: ["泪目", "刀"], note: "", group: "二刷" },
+    { id: 37, ts: 202611302210, created: "11-30 22:10", anime: "药屋少女的呢喃", season: "第一季", ep: "第 12 话", epShort: "EP 12", tc: "00:04:58", pos: 21, dur: "24:00", tags: ["发糖", "治愈"], note: "猫猫偷笑那一眼，镜头停留得刚好。", group: "" },
+    { id: 36, ts: 202611022036, created: "11-02 20:36", anime: "迷宫饭", season: "第一季", ep: "第 05 话", epShort: "EP 05", tc: "00:07:12", pos: 30, dur: "23:50", tags: ["爆笑", "颜艺"], note: "烹饪流程拍得比正餐还认真，笑死。", group: "轻松补番" },
+    { id: 35, ts: 202609181922, created: "09-18 19:22", anime: "紫罗兰永恒花园", season: "第一季", ep: "第 10 话", epShort: "EP 10", tc: "00:16:45", pos: 70, dur: "24:00", tags: ["催泪", "值得二刷"], note: "写信那一段从配乐到镜头都顶不住。", group: "二刷" },
+    { id: 34, ts: 202606032350, created: "06-03 23:50", anime: "凉宫春日的忧郁", season: "2006 版", ep: "第 12 话", epShort: "EP 12", tc: "00:22:08", pos: 92, dur: "24:00", tags: ["名场面", "转场"], note: "", group: "" },
+    { id: 33, ts: 202603111804, created: "03-11 18:04", anime: "新世纪福音战士", season: "TV 版", ep: "第 24 话", epShort: "EP 24", tc: "00:21:30", pos: 88, dur: "24:00", tags: ["致郁", "声优演技"], note: "真嗣和薰那段对话，声优的停顿换来完全不一样的意味。", group: "" }
+  ];
+
+  ITEMS.forEach(function (it) {
+    it.tagObjs = it.tags.map(function (name) {
+      var color = TAG_COLORS[name] || "#9E9E9E";
+      return { n: name, c: color, ink: inkFor(color) };
+    });
+  });
+
+  var state = { sort: "desc", query: "", tag: "", group: "", theme: "dark" };
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (m) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[m];
+    });
+  }
+
+  function rgb(hex) {
+    return [1, 3, 5].map(function (i) { return parseInt(hex.slice(i, i + 2), 16); });
+  }
+
+  function relLum(hex) {
+    var c = rgb(hex).map(function (v) {
+      v = v / 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  }
+
+  function inkFor(hex) {
+    return relLum(hex) <= 0.179 ? "#FFFFFF" : "#0B1118";
+  }
+
+  function rgba(hex, a) {
+    var c = rgb(hex);
+    return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")";
+  }
+
+  function pad3(n) {
+    return String(n).padStart(3, "0");
+  }
+
+  function visibleItems() {
+    var q = state.query.trim().toLowerCase();
+    var list = ITEMS.filter(function (it) {
+      if (state.tag && it.tags.indexOf(state.tag) < 0) return false;
+      if (state.group) {
+        var g = it.group || "未分组";
+        if (g !== state.group) return false;
+      }
+      if (!q) return true;
+      var hay = [it.anime, it.season, it.ep, it.tc, it.note, it.group || "未分组"].concat(it.tags).join(" ").toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+    list.sort(function (a, b) {
+      if (a.ts !== b.ts) return state.sort === "desc" ? b.ts - a.ts : a.ts - b.ts;
+      return state.sort === "desc" ? b.id - a.id : a.id - b.id;
+    });
+    return list;
+  }
+
+  var ICON_PLAY = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>';
+
+  function chipHtml(t) {
+    return '<span class="tagchip" style="background:' + t.c + ';color:' + t.ink + '">' + esc(t.n) + "</span>";
+  }
+
+  function acts() {
+    return '<div class="acts">' +
+      '<button type="button" class="act primary">跳转</button>' +
+      '<button type="button" class="act">编辑</button>' +
+      '<button type="button" class="act danger">删除</button>' +
+      "</div>";
+  }
+
+  function primaryColor(it) {
+    return it.tagObjs.length ? it.tagObjs[0].c : "#9E9E9E";
+  }
+
+  function cardA(it) {
+    var pc = primaryColor(it);
+    var tags = it.tagObjs.map(chipHtml).join("");
+    var note = it.note ? '<p class="tk-note">' + esc(it.note) + "</p>" : "";
+    var style = "--pc:" + pc + ";--pc-soft:" + rgba(pc, 0.13) + ";--pc-line:" + rgba(pc, 0.42) + ";--pc-ink:" + inkFor(pc);
+    return '<article class="card card-a" tabindex="0" style="' + style + '">' +
+      '<div class="tk-band"></div>' +
+      '<div class="tk-body">' +
+        '<div class="tk-head"><span class="tk-kind">书签票根</span><span>NO.' + pad3(it.id) + "</span></div>" +
+        '<h3 class="tk-anime">' + esc(it.anime) + "</h3>" +
+        '<p class="tk-meta">' + esc(it.season) + " · " + esc(it.ep) + "</p>" +
+        '<div class="tk-time"><span class="tk-time-ico">' + ICON_PLAY + '</span><span class="tk-time-txt">' + it.tc + "</span></div>" +
+        '<div class="tk-tags">' + tags + "</div>" + note +
+      "</div>" +
+      '<div class="tk-perf"><i class="notch l"></i><i class="notch r"></i></div>' +
+      '<div class="tk-stub">' +
+        '<div class="tk-stub-row"><span class="tk-group">' + (it.group ? "分组 · " + esc(it.group) : "未分组") + '</span><span class="tk-stub-date">' + it.created + " 添加</span></div>" +
+        acts() +
+      "</div>" +
+    "</article>";
+  }
+
+  function cardB(it) {
+    var pc = primaryColor(it);
+    var style = "--pc:" + pc + ";--pc-soft:" + rgba(pc, 0.12) + ";--pc-line:" + rgba(pc, 0.40) + ";--pc-ink:" + inkFor(pc);
+    var primary = it.tagObjs.length
+      ? '<span class="tagchip" style="background:' + pc + ";color:" + inkFor(pc) + '">★ ' + esc(it.tagObjs[0].n) + "</span>"
+      : '<span class="tagchip" style="background:#9E9E9E;color:#0B1118">未标记</span>';
+    var rest = it.tagObjs.slice(1).map(chipHtml).join("");
+    var note = it.note ? '<p class="b-note">' + esc(it.note) + "</p>" : "";
+    return '<article class="card card-b" tabindex="0" style="' + style + '">' +
+      '<span class="b-spine"></span>' +
+      '<div class="b-body">' +
+        '<div class="b-top">' + primary + '<span class="b-date">' + it.created + "</span></div>" +
+        '<h3 class="b-anime">' + esc(it.anime) + "</h3>" +
+        '<p class="b-meta">' + esc(it.season) + " · " + esc(it.ep) + "</p>" +
+        '<button type="button" class="b-time"><span class="b-time-ico">' + ICON_PLAY + "</span><b>" + it.tc + '</b><span class="b-time-go">跳转到此</span></button>' +
+        note +
+        '<div class="b-tags">' + rest + "</div>" +
+        '<div class="b-foot"><span class="b-group">' + (it.group ? "分组 · " + esc(it.group) : "未分组") + "</span>" + acts() + "</div>" +
+      "</div>" +
+    "</article>";
+  }
+
+  function cardC(it) {
+    var pct = it.pos;
+    var tags = it.tagObjs.map(function (t) {
+      return '<span class="c-tag" style="--tc-line:' + rgba(t.c, 0.46) + ";--tc-bg:" + rgba(t.c, 0.13) + '"><i style="background:' + t.c + '"></i>' + esc(t.n) + "</span>";
+    }).join("");
+    var note = it.note ? '<p class="c-note">' + esc(it.note) + "</p>" : "";
+    return '<article class="card card-c" tabindex="0">' +
+      '<span class="c-rail l"></span><span class="c-rail r"></span>' +
+      '<div class="c-body">' +
+        '<div class="c-top"><span class="c-epcode">' + esc(it.epShort) + "</span><span>ROLL · " + pad3(it.id) + "</span></div>" +
+        '<h3 class="c-anime">' + esc(it.anime) + "</h3>" +
+        '<p class="c-meta">' + esc(it.season) + " · " + esc(it.ep) + "</p>" +
+        '<div class="c-time-row"><span class="c-time-txt">' + it.tc + '</span><button type="button" class="c-play">▶ 跳转</button></div>' +
+        '<div class="c-ruler"><span class="c-fill" style="width:' + pct + '%"></span><span class="c-dot" style="left:' + pct + '%"></span></div>' +
+        '<div class="c-ruler-meta"><span>00:00</span><span>进度 ' + pct + "%</span><span>" + it.dur + "</span></div>" +
+        '<div class="c-tags">' + tags + "</div>" + note +
+        '<div class="c-foot"><span class="c-date">' + it.created + " 添加" + (it.group ? " · " + esc(it.group) : "") + "</span>" + acts() + "</div>" +
+      "</div>" +
+    "</article>";
+  }
+
+  function cardD(it) {
+    var pc = primaryColor(it);
+    var primaryName = it.tagObjs.length ? esc(it.tagObjs[0].n) : "未标记";
+    var note = it.note ? '<blockquote class="d-note">' + esc(it.note) + "</blockquote>" : "";
+    var tags = it.tagObjs.map(function (t) {
+      return '<span class="d-tag"><i style="background:' + t.c + '"></i>' + esc(t.n) + "</span>";
+    }).join("");
+    return '<article class="card card-d" tabindex="0" style="--pc:' + pc + '">' +
+      '<div class="d-body">' +
+        '<div class="d-top"><span class="d-primary"><i style="background:' + pc + '"></i>' + primaryName + '</span><span class="d-no">NO.' + pad3(it.id) + " · " + it.created + "</span></div>" +
+        '<div class="d-rule"></div>' +
+        '<h3 class="d-ep">' + esc(it.ep) + "</h3>" +
+        '<p class="d-anime">《' + esc(it.anime) + "》 · " + esc(it.season) + "</p>" +
+        '<div class="d-time-row"><button type="button" class="d-time"><span class="d-play">▶</span>' + it.tc + '</button><span class="d-dur">进度 ' + it.pos + "% / " + it.dur + "</span></div>" +
+        note +
+        '<div class="d-tags">' + tags + "</div>" +
+        '<div class="d-foot"><span class="d-group">' + (it.group ? "# " + esc(it.group) : "# 未分组") + "</span>" + acts() + "</div>" +
+      "</div>" +
+    "</article>";
+  }
+
+  function colsFor(width) {
+    if (width >= 1040) return 4;
+    if (width >= 760) return 3;
+    if (width >= 520) return 2;
+    return 1;
+  }
+
+  function renderWaterfall(el, items, cardFn) {
+    el.innerHTML = "";
+    if (!items.length) {
+      var empty = document.createElement("div");
+      empty.className = "wf-empty";
+      empty.textContent = (state.query || state.tag || state.group)
+        ? "没有匹配的书签：换个关键词或清除筛选试试。"
+        : "还没有书签。打开视频后在播放器里按 T 添加。";
+      el.appendChild(empty);
+      return;
+    }
+    var cols = colsFor(el.clientWidth || window.innerWidth);
+    var colEls = [];
+    var heights = [];
+    for (var i = 0; i < cols; i++) {
+      var col = document.createElement("div");
+      col.className = "wf-col";
+      el.appendChild(col);
+      colEls.push(col);
+      heights.push(0);
+    }
+    items.forEach(function (it) {
+      var temp = document.createElement("div");
+      temp.innerHTML = cardFn(it).trim();
+      var node = temp.firstElementChild;
+      var min = 0;
+      for (var j = 1; j < cols; j++) {
+        if (heights[j] < heights[min] - 1) min = j;
+      }
+      colEls[min].appendChild(node);
+      heights[min] += node.offsetHeight + 14;
+    });
+  }
+
+  function renderAll() {
+    var items = visibleItems();
+    var map = [["wf-a", cardA], ["wf-b", cardB], ["wf-c", cardC], ["wf-d", cardD]];
+    map.forEach(function (pair) {
+      var el = document.getElementById(pair[0]);
+      if (el) renderWaterfall(el, items, pair[1]);
+    });
+    document.querySelectorAll("[data-count]").forEach(function (n) {
+      n.textContent = String(items.length);
+    });
+  }
+
+  function fillSelects() {
+    var tagSel = document.getElementById("bm-tag");
+    var groupSel = document.getElementById("bm-group");
+    var tagCount = {};
+    var groups = [];
+    ITEMS.forEach(function (it) {
+      it.tags.forEach(function (t) { tagCount[t] = (tagCount[t] || 0) + 1; });
+      var g = it.group || "未分组";
+      if (groups.indexOf(g) < 0) groups.push(g);
+    });
+    Object.keys(TAG_COLORS).forEach(function (name) {
+      if (!tagCount[name]) return;
+      var o = document.createElement("option");
+      o.value = name;
+      o.textContent = name + "（" + tagCount[name] + "）";
+      tagSel.appendChild(o);
+    });
+    groups.forEach(function (g) {
+      var o = document.createElement("option");
+      o.value = g;
+      o.textContent = g;
+      groupSel.appendChild(o);
+    });
+  }
+
+  function bindEvents() {
+    document.querySelectorAll("[data-set-theme]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.theme = btn.getAttribute("data-set-theme");
+        document.documentElement.setAttribute("data-theme", state.theme);
+        document.querySelectorAll("[data-set-theme]").forEach(function (b) {
+          b.classList.toggle("on", b === btn);
+        });
+      });
+    });
+
+    document.querySelectorAll("[data-sort]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        state.sort = btn.getAttribute("data-sort");
+        document.querySelectorAll("[data-sort]").forEach(function (b) {
+          b.classList.toggle("on", b === btn);
+        });
+        renderAll();
+      });
+    });
+
+    var search = document.getElementById("bm-search");
+    search.addEventListener("input", function () {
+      state.query = search.value;
+      renderAll();
+    });
+    document.getElementById("bm-tag").addEventListener("change", function (e) {
+      state.tag = e.target.value;
+      renderAll();
+    });
+    document.getElementById("bm-group").addEventListener("change", function (e) {
+      state.group = e.target.value;
+      renderAll();
+    });
+
+    var timer = 0;
+    window.addEventListener("resize", function () {
+      clearTimeout(timer);
+      timer = setTimeout(renderAll, 120);
+    });
+  }
+
+  fillSelects();
+  bindEvents();
+  renderAll();
+})();
+</script>
+</body>
+</html>

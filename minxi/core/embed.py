@@ -1,15 +1,17 @@
-"""读取视频容器里的内嵌文本字幕（MKV / WebM）。
+"""读取视频容器里的内嵌字幕（MKV / WebM）。
 
 播放器除了同目录外挂字幕，也应该能显示容器内嵌的字幕轨（如 Matroska 的
 ``S_TEXT/ASS``、``S_TEXT/UTF8``）。这里只做低层解封装：按 EBML 结构跳过
-视频/音频块，只取出文本字幕轨的时间与原始文字，再交给 ``player.py`` 统一清洗
+视频/音频块，只取出字幕轨的时间与原始载荷，再交给 ``player.py`` 统一清洗
 成 ``SubtitleTrack``。
 
 * 支持 Matroska 文本字幕：``S_TEXT/ASS`` / ``S_TEXT/SSA``（块内为
   ``ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text``）、
   ``S_TEXT/UTF8`` / ``S_TEXT/ASCII`` / ``S_TEXT/WEBVTT``；
-* 图形字幕（PGS / VobSub 等）不在此模块解码，返回带 ``error`` 的占位轨道，
-  菜单不会把它当作可选文本字幕；
+* 支持 Matroska 图形字幕 ``S_HDMV/PGS``：把每个块的原始字节（zlib 压缩的
+  PGS 段序列）连同时间轴收进 ``image_blocks``，由 ``player.py`` 复用
+  ``.sup`` 的解析器解码成 ``ImageCue``；其他图形字幕（VobSub / DVB 等）
+  仍返回带 ``error`` 的占位轨道，菜单不会把它当作可选字幕；
 * 纯标准库 + ``mmap``，坏文件 / 截断文件容错，不抛异常给播放页。
 """
 
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import mmap
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,6 +43,10 @@ _TEXT_KINDS = {
     "S_TEXT/ASCII": "srt",
     "S_TEXT/WEBVTT": "vtt",
 }
+# 图形字幕：只收集原始块，位图由 player.py 的 .sup 解析器统一解码。
+_IMAGE_KINDS = {
+    "S_HDMV/PGS": "pgs",
+}
 
 
 @dataclass
@@ -54,7 +61,11 @@ class RawSubtitleEvent:
 
 @dataclass
 class RawSubtitleTrack:
-    """容器中的一条字幕轨。``error`` 非空表示无法作为文本字幕显示。"""
+    """容器中的一条字幕轨。``error`` 非空表示无法作为字幕显示。
+
+    文本字幕把每条事件放进 ``events``；PGS 图形字幕把每个原始块（zlib 压缩的
+    PGS 段序列）连同时钟放进 ``image_blocks``，交给 ``player.py`` 解码成位图。
+    """
 
     number: int
     codec: str
@@ -64,11 +75,13 @@ class RawSubtitleTrack:
     default: bool = False
     forced: bool = False
     events: list[RawSubtitleEvent] = field(default_factory=list)
+    # 图形字幕块：(起始毫秒, 时长毫秒或 None, 原始载荷字节)
+    image_blocks: list[tuple[int, int | None, bytes]] = field(default_factory=list)
     error: str = ""
 
     @property
     def ok(self) -> bool:
-        return not self.error and bool(self.events)
+        return not self.error and bool(self.events or self.image_blocks)
 
 
 def _vint_length(first: int) -> int:
@@ -131,6 +144,12 @@ def _record_block(
     duration_ms: int | None,
     payload: bytes,
 ) -> None:
+    if raw.kind == "pgs":
+        # 图形字幕不做文本解码：留下原始块（可能是 zlib 压缩的 PGS 段序列），
+        # 时间轴连同时长一起交给 player.py 的 SUP 解析器。
+        if payload:
+            raw.image_blocks.append((max(0, int(start_ms)), duration_ms, payload))
+        return
     if raw.kind in ("ass", "ssa"):
         text = payload.decode("utf-8", "replace").rstrip("\x00")
         parts = text.split(",", 8)
@@ -229,9 +248,17 @@ def _resolve_events(raw: RawSubtitleTrack) -> None:
         )
 
 
-def _read_mkv_text_tracks(path: Path) -> list[RawSubtitleTrack]:
+def _read_mkv_text_tracks(
+    path: Path,
+    should_cancel: Callable[[], bool] | None = None,
+) -> list[RawSubtitleTrack]:
+    def cancelled() -> bool:
+        return should_cancel is not None and should_cancel()
+
+    if cancelled():
+        return []
     info = mkv.read_info(path)
-    if not info.ok:
+    if not info.ok or cancelled():
         return []
     subtitle_tracks = [track for track in info.tracks if track.is_subtitle]
     if not subtitle_tracks:
@@ -241,7 +268,7 @@ def _read_mkv_text_tracks(path: Path) -> list[RawSubtitleTrack]:
     states: dict[int, RawSubtitleTrack] = {}
     for track in subtitle_tracks:
         codec = track.codec.strip()
-        kind = _TEXT_KINDS.get(codec.upper(), "")
+        kind = _TEXT_KINDS.get(codec.upper(), "") or _IMAGE_KINDS.get(codec.upper(), "")
         raw = RawSubtitleTrack(
             number=int(track.number),
             codec=codec,
@@ -284,6 +311,8 @@ def _read_mkv_text_tracks(path: Path) -> list[RawSubtitleTrack]:
                     if seg_end > seg_start:
                         pos = seg_start
                         while pos < seg_end:
+                            if cancelled():
+                                return raws
                             eid, size, content, after = _element(buf, pos)
                             if eid is None or size is None or after is None:
                                 break
@@ -294,11 +323,17 @@ def _read_mkv_text_tracks(path: Path) -> list[RawSubtitleTrack]:
                     buf.close()
         except (OSError, ValueError):
             for raw in states.values():
-                if not raw.events:
+                if not raw.events and not raw.image_blocks:
                     raw.error = "读取内嵌字幕失败"
 
+    if cancelled():
+        return raws
     for raw in raws:
         if raw.error:
+            continue
+        if raw.kind == "pgs":
+            if not raw.image_blocks:
+                raw.error = "内嵌 PGS 字幕里没有可显示的画面。"
             continue
         if not raw.events:
             raw.error = "内嵌字幕里没有可显示的文本。"
@@ -307,12 +342,20 @@ def _read_mkv_text_tracks(path: Path) -> list[RawSubtitleTrack]:
     return raws
 
 
-def read_subtitles(video_path: str | os.PathLike[str]) -> list[RawSubtitleTrack]:
-    """读取视频文件内嵌文本字幕轨；MKV / WebM 之外的容器暂返回空列表。"""
+def read_subtitles(
+    video_path: str | os.PathLike[str],
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> list[RawSubtitleTrack]:
+    """读取视频文件的内嵌字幕轨（文本 + PGS 图形）；其他容器暂返回空列表。
+
+    ``should_cancel`` 供后台扫描使用：切集 / 关闭播放器时返回 True 即可尽早
+    停止遍历大文件，避免继续占用机械硬盘带宽。
+    """
     path = Path(video_path)
     if path.suffix.lower() not in (".mkv", ".webm"):
         return []
     try:
-        return _read_mkv_text_tracks(path)
+        return _read_mkv_text_tracks(path, should_cancel)
     except Exception:  # noqa: BLE001 - 坏容器不能把播放器带崩
         return []

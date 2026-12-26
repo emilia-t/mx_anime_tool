@@ -18,6 +18,7 @@ from __future__ import annotations
 import html
 import math
 import os
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -37,12 +38,14 @@ from PySide6.QtGui import (
     QFontMetrics,
     QIcon,
     QImage,
+    QKeySequence,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
+    QShortcut,
     QTransform,
 )
 from PySide6.QtWidgets import (
@@ -63,13 +66,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import bookmarks as bookmarks_mod
 from ..core import config as config_mod
 from ..core import framegen
 from ..core import player as player_mod
 from ..core import superres
 from . import theme
+from .bookmark_dialog import BookmarkEditDialog
 from .console import ConsoleWidget
 from .superres_render import SuperResolutionSurface
+from .task import Task
 
 try:  # 播放器是可选的 QtMultimedia 模块，缺了也要能打开主界面
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
@@ -559,13 +565,19 @@ class VideoCanvas(QGraphicsView):
 
 
 class PlayerSeekBar(QWidget):
-    """B 站风格进度条：细轨道、悬停加粗、时间气泡、点哪跳哪 / 拖动预览。"""
+    """B 站风格进度条：细轨道、悬停加粗、时间气泡、点哪跳哪 / 拖动预览。
+
+    书签以垂直刻度细条（Tick Mark）画在对应时间点，颜色取书签主标签颜色；
+    鼠标悬浮到刻度上时高亮该刻度并发出 ``bookmark_hovered`` 供上层展示详情。
+    """
 
     seek_requested = Signal(int)
     valueChanged = Signal(int)
+    bookmark_hovered = Signal(object, float)
 
     PADDING = 5.0
     TRACK_Y_OFFSET = 9.0  # 轨道中心距控件底部
+    MARKER_HIT = 6.0  # 鼠标离书签刻度多近算悬浮到刻度上（像素）
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -580,6 +592,8 @@ class PlayerSeekBar(QWidget):
         self._value = 0
         self._hover_x: float | None = None
         self._pressed = False
+        self._bookmarks: list[dict] = []
+        self._hover_bookmark: dict | None = None
 
     # ---- 数据接口（兼容旧 QSlider 调用习惯）----
     def minimum(self) -> int:
@@ -614,6 +628,73 @@ class PlayerSeekBar(QWidget):
     @property
     def hover_x(self) -> float | None:
         return self._hover_x
+
+    # ---- 书签刻度 ----
+    def set_bookmarks(self, bookmarks: list[dict] | None) -> None:
+        self._bookmarks = [dict(item) for item in (bookmarks or [])]
+        if self._hover_bookmark is not None:
+            current_id = str(self._hover_bookmark.get("id") or "")
+            found = next(
+                (item for item in self._bookmarks if str(item.get("id") or "") == current_id),
+                None,
+            )
+            if found is None:
+                self._hover_bookmark = None
+                self.bookmark_hovered.emit(None, 0.0)
+        self.update()
+
+    def bookmarks(self) -> list[dict]:
+        return [dict(item) for item in self._bookmarks]
+
+    @property
+    def hover_bookmark(self) -> dict | None:
+        return self._hover_bookmark
+
+    def marker_x(self, position_ms: float) -> float | None:
+        """书签时间点对应的刻度中心 x 坐标；进度条尚未加载时长时返回 None。"""
+        span = self._max - self._min
+        if span <= 0:
+            return None
+        rect = self._track_rect(3.0)
+        ratio = max(0.0, min(1.0, (float(position_ms) - self._min) / span))
+        return rect.left() + rect.width() * ratio
+
+    def bookmark_at(self, x: float) -> dict | None:
+        """返回离 x 最近且在命中范围内的书签刻度。"""
+        if self._max <= self._min or not self._bookmarks:
+            return None
+        best: dict | None = None
+        best_dist = self.MARKER_HIT
+        for item in self._bookmarks:
+            try:
+                position = float(item.get("position_ms") or 0)
+            except (TypeError, ValueError):
+                continue
+            mx = self.marker_x(position)
+            if mx is None:
+                continue
+            dist = abs(float(x) - mx)
+            if dist <= self.MARKER_HIT and (best is None or dist < best_dist):
+                best = item
+                best_dist = dist
+        return best
+
+    def _set_hover_bookmark(self, mark: dict | None, x: float | None = None) -> None:
+        old_id = str((self._hover_bookmark or {}).get("id") or "")
+        new_id = str((mark or {}).get("id") or "")
+        had = self._hover_bookmark is not None
+        if old_id == new_id and had == (mark is not None):
+            return
+        self._hover_bookmark = mark
+        if mark is None:
+            self.bookmark_hovered.emit(None, 0.0)
+            return
+        try:
+            position = float(mark.get("position_ms") or 0)
+        except (TypeError, ValueError):
+            position = 0.0
+        anchor = self.marker_x(position)
+        self.bookmark_hovered.emit(mark, float(x if x is not None else (anchor or 0.0)))
 
     # ---- 几何 ----
     def _track_rect(self, thickness: float) -> QRectF:
@@ -670,8 +751,17 @@ class PlayerSeekBar(QWidget):
             painter.setBrush(QColor(HUD_ACCENT))
             painter.drawRoundedRect(fill, thickness / 2.0, thickness / 2.0)
 
-        # 悬停 / 拖动：时间气泡 + 当前位置圆点
-        if enabled and self._hover_x is not None and self._max > self._min:
+        # 书签刻度（垂直细条，颜色取主标签色）
+        if enabled and self._bookmarks:
+            self._paint_bookmarks(painter, rect)
+
+        # 悬停 / 拖动：时间气泡 + 当前位置圆点（悬浮到书签刻度上时改由书签详情浮层展示）
+        if (
+            enabled
+            and self._hover_x is not None
+            and self._max > self._min
+            and self._hover_bookmark is None
+        ):
             self._paint_preview(painter, rect)
         if enabled and active:
             cy = rect.center().y()
@@ -680,6 +770,39 @@ class PlayerSeekBar(QWidget):
             painter.setBrush(QColor(255, 255, 255, 255))
             painter.drawEllipse(QPointF(hx, cy), 5.5, 5.5)
         painter.end()
+
+    def _paint_bookmarks(self, painter: QPainter, track: QRectF) -> None:
+        """在进度条上画书签刻度：垂直细条 Tick Mark，颜色取主标签颜色。"""
+        cy = track.center().y()
+        top = cy - 8.0
+        bottom = cy + 5.0
+        hovered_id = str((self._hover_bookmark or {}).get("id") or "")
+        for item in self._bookmarks:
+            try:
+                position = float(item.get("position_ms") or 0)
+            except (TypeError, ValueError):
+                continue
+            mx = self.marker_x(position)
+            if mx is None:
+                continue
+            color = QColor(str(item.get("primary_color") or "#9E9E9E"))
+            if not color.isValid():
+                color = QColor("#9E9E9E")
+            hovered = bool(hovered_id) and str(item.get("id") or "") == hovered_id
+            width = 5.0 if hovered else 3.4
+            if hovered:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, 235))
+                painter.drawRoundedRect(
+                    QRectF(mx - width / 2.0 - 1.4, top - 1.6, width + 2.8, bottom - top + 3.2),
+                    3.2,
+                    3.2,
+                )
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawRoundedRect(
+                QRectF(mx - width / 2.0, top, width, bottom - top), width / 2.0, width / 2.0
+            )
 
     def _paint_preview(self, painter: QPainter, track: QRectF) -> None:
         assert self._hover_x is not None
@@ -722,6 +845,7 @@ class PlayerSeekBar(QWidget):
         ):
             self._pressed = True
             self._hover_x = self._clamp_x(event.position().x())
+            self._set_hover_bookmark(None)
             self.setValue(self._value_at(self._hover_x))
             self.update()
             event.accept()
@@ -732,7 +856,11 @@ class PlayerSeekBar(QWidget):
         if self._max > self._min and self.isEnabled():
             self._hover_x = self._clamp_x(event.position().x())
             if self._pressed:
+                self._set_hover_bookmark(None)
                 self.setValue(self._value_at(self._hover_x))
+            else:
+                mark = self.bookmark_at(self._hover_x)
+                self._set_hover_bookmark(mark, self._hover_x)
             self.update()
             event.accept()
             return
@@ -752,6 +880,7 @@ class PlayerSeekBar(QWidget):
     def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         if not self._pressed:
             self._hover_x = None
+            self._set_hover_bookmark(None)
             self.update()
         super().leaveEvent(event)
 
@@ -888,6 +1017,19 @@ def _player_icon(kind: str, color: QColor, size: int = 15) -> QIcon:
         painter.setPen(pen)
         for y in (4.0, 8.0, 12.0):
             painter.drawLine(QPointF(6.4, y), QPointF(13.6, y))
+    elif kind == "bookmark":
+        painter.drawPolyline(
+            QPolygonF(
+                [
+                    QPointF(4.2, 2.8),
+                    QPointF(11.8, 2.8),
+                    QPointF(11.8, 13.6),
+                    QPointF(8.0, 10.8),
+                    QPointF(4.2, 13.6),
+                    QPointF(4.2, 2.8),
+                ]
+            )
+        )
     elif kind == "check":
         check_pen = QPen(
             color,
@@ -1250,6 +1392,77 @@ class EpisodePanel(HudPopup):
                 return
 
 
+class BookmarkTooltip(QFrame):
+    """进度条书签刻度的悬停详情浮层：时间点、全部标签（带颜色）与说明备注。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("playerBookmarkTip")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setMaximumWidth(340)
+        self.setStyleSheet(
+            """
+QFrame#playerBookmarkTip {
+    background: rgba(11, 17, 25, 0.97);
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    border-radius: 8px;
+}
+QLabel {
+    background: transparent;
+    color: #EEF5FB;
+    font-size: 11.5px;
+}
+"""
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(5)
+        self.meta_label = QLabel(self)
+        self.meta_label.setStyleSheet("color: #9FB4C8; font-size: 11px;")
+        self.tags_label = QLabel(self)
+        self.tags_label.setTextFormat(Qt.TextFormat.RichText)
+        self.tags_label.setWordWrap(True)
+        self.tags_label.setStyleSheet("font-size: 11.5px;")
+        self.note_label = QLabel(self)
+        self.note_label.setWordWrap(True)
+        self.note_label.setStyleSheet("color: #DCE8F2; font-size: 11.5px;")
+        layout.addWidget(self.meta_label)
+        layout.addWidget(self.tags_label)
+        layout.addWidget(self.note_label)
+
+    def set_bookmark(self, bookmark: dict) -> None:
+        anime = html.escape(str(bookmark.get("anime") or "").strip())
+        season = html.escape(str(bookmark.get("season") or "").strip())
+        episode = html.escape(str(bookmark.get("episode") or "").strip())
+        clock = html.escape(
+            str(bookmark.get("clock_text") or bookmarks_mod.format_clock(bookmark.get("position_ms")))
+        )
+        meta_bits = [bit for bit in (anime, season, episode) if bit]
+        meta_bits.append(
+            f"<span style='font-family: Consolas, monospace; color: #FFFFFF; font-weight: 600;'>{clock}</span>"
+        )
+        self.meta_label.setText(" · ".join(meta_bits))
+
+        chips: list[str] = []
+        for item in bookmark.get("tag_items") or []:
+            name = html.escape(str(item.get("name") or ""))
+            color = html.escape(str(item.get("color") or bookmarks_mod.DEFAULT_TAG_COLOR))
+            ink = html.escape(str(item.get("ink") or bookmarks_mod.contrast_ink(color)))
+            prefix = "★ " if item.get("primary") else ""
+            chips.append(
+                f"<span style='background-color: {color}; color: {ink}; "
+                f"font-weight: 600;'>&nbsp;{prefix}{name}&nbsp;</span>"
+            )
+        self.tags_label.setText("&nbsp; ".join(chips) if chips else "（无标签）")
+
+        note = str(bookmark.get("note") or "").strip()
+        if note:
+            self.note_label.setText("备注：" + html.escape(note).replace("\n", "<br>"))
+        else:
+            self.note_label.setText("<span style='color: #7F93A7;'>备注：（无）</span>")
+        self.adjustSize()
+
+
 class PlayerView(QWidget):
     """内置播放页：整页只有视频画布 + 悬浮在视频内的 B 站式控件层。"""
 
@@ -1259,12 +1472,16 @@ class PlayerView(QWidget):
     # 播放页 → 主窗口：视频切换（记录上次播放集数 / 观看历史）与进度更新
     video_changed = Signal(str, str)
     progress_changed = Signal(str, int, int)
+    # 播放页内新增 / 修改书签后发出，主窗口转发给书签管理页并刷新其它播放页
+    bookmarks_changed = Signal()
 
     def __init__(
         self,
         console: ConsoleWidget,
         cfg: config_mod.Config,
         parent: QWidget | None = None,
+        *,
+        bookmarks: bookmarks_mod.BookmarkStore | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("page")
@@ -1273,10 +1490,16 @@ class PlayerView(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.console = console
         self.cfg = cfg
+        self.bookmarks = (
+            bookmarks if bookmarks is not None else bookmarks_mod.BookmarkStore(cfg=cfg)
+        )
+        self._work_meta: dict = {}
+        self._force_start_ms: int | None = None
+        self._pending_forced = False
         self._available = QMediaPlayer is not None
         self._video_path: Path | None = None
         self._sub_paths: list[Path] = []  # 同目录外挂字幕文件（按优先级排好）
-        self._embedded_tracks: list[player_mod.SubtitleTrack] = []  # 容器内嵌文本字幕
+        self._embedded_tracks: list[player_mod.SubtitleTrack] = []  # 容器内嵌字幕轨（文本 + PGS）
         self._embedded_errors: list[player_mod.SubtitleTrack] = []  # 无法显示的图形字幕等
         # 0 = 关闭字幕；1..len(_sub_paths) = 外挂字幕；之后接内嵌字幕
         self._sub_choice = 0
@@ -1299,6 +1522,12 @@ class PlayerView(QWidget):
         self._resume_applied = True
         self._closed = False
         self._syncing_episode_ui = False
+        # 字幕加载全部在后台线程做：代际号 + 取消标志防止慢盘扫描阻塞界面或旧结果回写
+        self._load_gen = 0
+        self._sub_cancel = threading.Event()
+        self._sub_tasks: list[Task] = []
+        self._sub_user_choice = False
+        self._sub_auto = False
         self._tab_title = "视频播放"
         self._speed = 1.0
         self._hud_visible = False
@@ -1331,6 +1560,12 @@ class PlayerView(QWidget):
         self._build_ui()
         self._apply_style()
         self._set_sub_status("同名字幕：未检测", "muted")
+        # 快捷键 T：弹出「添加书签」窗口（焦点在播放页及其子控件时生效，弹窗输入时不抢占）
+        self._bookmark_shortcut = QShortcut(QKeySequence("T"), self)
+        self._bookmark_shortcut.setContext(
+            Qt.ShortcutContext.WidgetWithChildrenShortcut
+        )
+        self._bookmark_shortcut.activated.connect(self.open_bookmark_dialog)
 
         # ---- 播放后端 ----
         self.player = None
@@ -1463,10 +1698,14 @@ class PlayerView(QWidget):
         self._bottom_layout.setSpacing(0)
 
         self.seek_slider = PlayerSeekBar(self.bottom_hud)
-        self.seek_slider.setToolTip("点击或拖动跳转进度（悬停预览时间）")
+        self.seek_slider.setToolTip("点击或拖动跳转进度（悬停预览时间 / 书签刻度看详情）")
         self.seek_slider.valueChanged.connect(self._on_slider_value_changed)
         self.seek_slider.seek_requested.connect(self._seek_to)
+        self.seek_slider.bookmark_hovered.connect(self._on_bookmark_hovered)
         self._bottom_layout.addWidget(self.seek_slider)
+        # 进度条书签刻度的悬停详情浮层（在视频画布内，跟随书签刻度定位）
+        self.bookmark_tip = BookmarkTooltip(viewport)
+        self.bookmark_tip.hide()
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
@@ -1481,13 +1720,13 @@ class PlayerView(QWidget):
         self.prev_ep_btn = self._hud_button(
             self.bottom_hud, size=30, icon_kind="prev"
         )
-        self.prev_ep_btn.setToolTip("上一集")
+        self.prev_ep_btn.setToolTip("上一集（P）")
         self.prev_ep_btn.clicked.connect(self.previous_episode)
 
         self.next_ep_btn = self._hud_button(
             self.bottom_hud, size=30, icon_kind="next"
         )
-        self.next_ep_btn.setToolTip("下一集")
+        self.next_ep_btn.setToolTip("下一集（N）")
         self.next_ep_btn.clicked.connect(self.next_episode)
 
         self.time_label = QLabel("00:00 / 00:00", self.bottom_hud)
@@ -1505,7 +1744,17 @@ class PlayerView(QWidget):
         row.addWidget(self.time_label, 0)
         row.addStretch(1)
 
-        # ---- 右侧：选集 / 字幕 / 倍速 / 音量 / 全屏 ----
+        # ---- 右侧：书签 / 选集 / 字幕 / 倍速 / 音量 / 全屏 ----
+        self.bookmark_btn = QPushButton("书签", self.bottom_hud)
+        self.bookmark_btn.setObjectName("playerHudTextBtn")
+        self.bookmark_btn.setFixedSize(62, 30)
+        self.bookmark_btn.setIcon(_player_icon("bookmark", QColor(HUD_TEXT), 13))
+        self.bookmark_btn.setIconSize(QSize(13, 13))
+        self.bookmark_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bookmark_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.bookmark_btn.setToolTip("添加书签（快捷键 T）：记录当前时间点的标签与备注")
+        self.bookmark_btn.clicked.connect(self.open_bookmark_dialog)
+
         self.episode_btn = QPushButton("选集", self.bottom_hud)
         self.episode_btn.setObjectName("playerHudTextBtn")
         self.episode_btn.setFixedSize(68, 30)
@@ -1513,7 +1762,7 @@ class PlayerView(QWidget):
         self.episode_btn.setIconSize(QSize(14, 14))
         self.episode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.episode_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.episode_btn.setToolTip("展开选集 / 跳转集数")
+        self.episode_btn.setToolTip("展开选集 / 跳转集数（N 下一集 · P 上一集）")
         self.episode_btn.clicked.connect(self._toggle_episode_panel)
 
         self.subtitle_btn = QPushButton("字幕", self.bottom_hud)
@@ -1529,7 +1778,7 @@ class PlayerView(QWidget):
         self.speed_btn.setFixedSize(54, 30)
         self.speed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.speed_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.speed_btn.setToolTip("播放倍速")
+        self.speed_btn.setToolTip("播放倍速（C 加速 / X 减速 / Z 重置）")
         self.speed_btn.clicked.connect(self._toggle_speed_menu)
 
         self.sr_btn = QPushButton("超分", self.bottom_hud)
@@ -1561,7 +1810,7 @@ class PlayerView(QWidget):
         self.volume_slider.setValue(80)
         self.volume_slider.setFixedSize(66, 22)
         self.volume_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.volume_slider.setToolTip("音量")
+        self.volume_slider.setToolTip("音量（↑ / ↓）")
         self.volume_slider.valueChanged.connect(self._on_volume_changed)
 
         self.fullscreen_btn = self._hud_button(
@@ -1572,6 +1821,7 @@ class PlayerView(QWidget):
         self.fullscreen_btn.setToolTip("全屏播放（F11 / 双击画面）")
         self.fullscreen_btn.clicked.connect(self._toggle_fullscreen)
 
+        row.addWidget(self.bookmark_btn, 0)
         row.addWidget(self.episode_btn, 0)
         row.addWidget(self.subtitle_btn, 0)
         row.addWidget(self.sr_btn, 0)
@@ -1919,6 +2169,7 @@ QLabel#playerMenuHint {{
             self.speed_btn,
             self.subtitle_btn,
             self.sr_btn,
+            self.bookmark_btn,
             self.episode_btn,
             self.mute_btn,
             self.volume_slider,
@@ -1942,6 +2193,7 @@ QLabel#playerMenuHint {{
             )
         )
         self.episode_btn.setIcon(_player_icon("list", text, 14))
+        self.bookmark_btn.setIcon(_player_icon("bookmark", text, 13))
 
     def _repolish(self, widget: QWidget) -> None:
         widget.style().unpolish(widget)
@@ -1980,9 +2232,9 @@ QLabel#playerMenuHint {{
 
     def _sync_fullscreen_button(self) -> None:
         self.fullscreen_btn.setToolTip(
-            "退出全屏（Esc / F11 / 双击画面）"
+            "退出全屏（F / Esc / F11 / 双击画面）"
             if self._fullscreen_ui
-            else "全屏播放（F11 / 双击画面）"
+            else "全屏播放（F / F11 / 双击画面）"
         )
         self._sync_icons()
 
@@ -2085,6 +2337,7 @@ QLabel#playerMenuHint {{
         self.bottom_hud.setVisible(show)
         if not show:
             self.center_play_btn.hide()
+            self._hide_bookmark_tip()
         else:
             self._sync_center_play()
         self.video.overlay.set_bottom_reserve(58.0 if show else 0.0)
@@ -2110,6 +2363,8 @@ QLabel#playerMenuHint {{
             self.sub_menu,
             self.speed_menu,
             self.sr_menu,
+            self.fg_menu,
+            self.bookmark_tip,
         ):
             widget.raise_()
 
@@ -2158,6 +2413,7 @@ QLabel#playerMenuHint {{
         width, height = viewport.width(), viewport.height()
         if width <= 0 or height <= 0:
             return
+        self._hide_bookmark_tip()
         if self.video.overlay.geometry() != viewport.rect():
             self.video.overlay.setGeometry(viewport.rect())
         top_h = TOP_HUD_H_FULL if self._fullscreen_ui else TOP_HUD_H
@@ -2666,8 +2922,14 @@ QLabel#playerMenuHint {{
         start_path: str | Path | None = None,
         *,
         work_id: str = "",
+        meta: dict | None = None,
+        start_ms: int | None = None,
     ) -> bool:
-        """按作品集数列表打开播放页：支持选集、上一集 / 下一集与跳转。"""
+        """按作品集数列表打开播放页：支持选集、上一集 / 下一集与跳转。
+
+        ``meta`` 是书签分组用的元信息（anime / season / season_index）；
+        ``start_ms`` 给定时首集加载完成后直接跳到该时间点（书签一键跳转播放用）。
+        """
         normalized: list[dict] = []
         for item in episodes or []:
             if isinstance(item, dict):
@@ -2708,6 +2970,7 @@ QLabel#playerMenuHint {{
             return False
         self._work_title = str(title or "").strip()
         self._work_id = str(work_id or "").strip()
+        self._work_meta = dict(meta or {})
         self._episodes = normalized
         start_index = 0
         if start_path:
@@ -2723,6 +2986,9 @@ QLabel#playerMenuHint {{
                     break
         self._close_popups()
         self._episode_index = start_index
+        self._force_start_ms = (
+            max(0, int(start_ms)) if start_ms is not None else None
+        )
         self._rebuild_episode_ui()
         return self._load_video(Path(str(normalized[start_index]["path"])))
 
@@ -2851,6 +3117,8 @@ QLabel#playerMenuHint {{
         else:
             self._work_title = ""
             self._work_id = ""
+            self._work_meta = {}
+            self._force_start_ms = None
             self._episodes = [
                 {"path": path, "label": "当前视频", "name": path.name, "resume_ms": 0}
             ]
@@ -2871,6 +3139,11 @@ QLabel#playerMenuHint {{
         self._tick.stop()
         self._hud_timer.stop()
         self._resume_timer.stop()
+        # 取消上一次的字幕后台扫描，避免旧任务继续占慢盘带宽
+        self._sub_cancel.set()
+        self._sub_cancel = threading.Event()
+        self._load_gen += 1
+        load_gen = self._load_gen
         self.player.stop()
         self.player.setSource(QUrl())
         self._video_path = path
@@ -2878,6 +3151,13 @@ QLabel#playerMenuHint {{
         self._duration_ms = 0
         self._track = None
         self._sub_choice = 0
+        self._sub_paths = []
+        self._embedded_tracks = []
+        self._embedded_errors = []
+        self._sub_user_choice = False
+        self._sub_auto = False
+        self._cached_image_cue = None
+        self._cached_image = None
         self._sr_last_size = (0, 0)
         self._reset_fg_pair()
         if self.video.sr_surface is not None and self._sr_active:
@@ -2887,6 +3167,10 @@ QLabel#playerMenuHint {{
         self._set_hud_visible(True, force=True)
         self.info_label.setText(f"{path.name} · 正在加载…")
         self.video.prepare_video()
+        self.video.overlay.set_text("")
+        self.video.overlay.set_image(None)
+        self._set_sub_status("正在检测字幕…", "muted")
+        self._sync_subtitle_btn()
 
         pending = 0
         if 0 <= self._episode_index < len(self._episodes):
@@ -2896,17 +3180,24 @@ QLabel#playerMenuHint {{
                     pending = max(0, int(item.get("resume_ms") or 0))
                 except (TypeError, ValueError):
                     pending = 0
-        # 设置里关闭「自动跳转到上次播放进度」时从头开始（播放进度仍记录）
-        if not bool(getattr(self.cfg, "player_resume_last", True)):
+        forced = self._force_start_ms
+        self._force_start_ms = None
+        self._pending_forced = False
+        if forced is not None:
+            # 书签 / 外部指定时间点：即使关闭了「自动续播」也强制跳到该位置
+            pending = max(0, int(forced))
+            self._pending_forced = True
+        elif not bool(getattr(self.cfg, "player_resume_last", True)):
+            # 设置里关闭「自动跳转到上次播放进度」时从头开始（播放进度仍记录）
             pending = 0
         self._pending_resume_ms = pending
         self._resume_applied = pending <= 0
+        self.refresh_bookmarks()
 
         self._update_title_label()
-
-        self._load_same_name_subtitles(path)
         self._sync_center_play()
 
+        # 先启动视频后端：字幕查找 / 内嵌轨扫描会读整块硬盘，交给后台任务
         self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.player.setPlaybackRate(self._speed)
         self.console.write(f"打开视频：{path}", "info")
@@ -2914,6 +3205,7 @@ QLabel#playerMenuHint {{
             str(path), self._current_episode_label() or path.stem
         )
         self.player.play()
+        self._start_subtitle_load(path, load_gen)
         return True
 
     def current_progress(self) -> tuple[str, int, int] | None:
@@ -2949,17 +3241,26 @@ QLabel#playerMenuHint {{
         if self._play_state != "playing" or self._duration_ms <= 0:
             return
         target = int(self._pending_resume_ms)
+        forced = self._pending_forced
         self._resume_applied = True
         self._pending_resume_ms = 0
-        if target >= max(0, self._duration_ms - 1500):
+        self._pending_forced = False
+        if not forced and target >= max(0, self._duration_ms - 1500):
             return
+        if self._duration_ms > 0:
+            target = min(target, self._duration_ms)
         self.player.setPosition(target)
         self._sync_position_ui(target)
         self._update_subtitle(target)
         self._remember_current_resume(target)
-        self.console.write(
-            f"从 {player_mod.format_ms(target)} 继续播放", "info"
-        )
+        if forced:
+            self.console.write(
+                f"已跳转到书签时间点 {player_mod.format_ms(target)}", "info"
+            )
+        else:
+            self.console.write(
+                f"从 {player_mod.format_ms(target)} 继续播放", "info"
+            )
 
     def _remember_current_resume(self, position_ms: int) -> None:
         if not 0 <= self._episode_index < len(self._episodes):
@@ -3033,33 +3334,103 @@ QLabel#playerMenuHint {{
 
     # ------------------------------------------------------------------ 字幕
 
-    def _load_same_name_subtitles(self, video_path: Path) -> None:
-        """加载可选字幕：同目录外挂字幕优先，其次容器内嵌文本字幕。"""
-        subs = player_mod.find_subtitles(video_path)
-        embedded = player_mod.read_embedded_subtitles(video_path)
-        usable_embedded = [track for track in embedded if track.ok]
-        embedded_errors = [track for track in embedded if not track.ok]
-        self._sub_paths = subs
-        self._embedded_tracks = usable_embedded
-        self._embedded_errors = embedded_errors
-        self._sub_choice = 0
+    def _forget_task(self, task: Task) -> None:
+        if task in self._sub_tasks:
+            self._sub_tasks.remove(task)
+
+    def _start_subtitle_load(self, path: Path, gen: int) -> None:
+        """后台收集字幕：同目录外挂字幕优先，其次容器内嵌文本 / PGS 字幕。
+
+        分两段回报：外挂字幕先加载并尽快挂上，容器内嵌轨随后扫描；切集或关闭时
+        ``_sub_cancel`` 置位，让慢盘上的全文件扫描尽早停下，旧结果按代际号丢弃。
+        """
+        cancel = self._sub_cancel
+        task = Task()
+
+        def job() -> object:
+            subs = player_mod.find_subtitles(path)
+            first = player_mod.load_track(subs[0]) if subs else None
+            task.report(("external", subs, first))
+            if cancel.is_set():
+                return ("embedded", [])
+            embedded = player_mod.read_embedded_subtitles(
+                path, should_cancel=cancel.is_set
+            )
+            return ("embedded", embedded)
+
+        def on_progress(payload) -> None:
+            _kind, subs, first = payload
+            if self._closed or gen != self._load_gen or cancel.is_set():
+                return
+            self._on_external_subtitles_ready(subs, first)
+
+        def on_finished(payload) -> None:
+            _kind, embedded = payload
+            if self._closed or gen != self._load_gen or cancel.is_set():
+                return
+            self._on_embedded_subtitles_ready(embedded)
+
+        task.set_fn(job)
+        task.progress.connect(on_progress)
+        task.finished.connect(on_finished)
+        task.failed.connect(
+            lambda message: self.console.write(f"字幕加载失败：{message}", "warn")
+        )
+        task.finished.connect(lambda _v, t=task: self._forget_task(t))
+        task.failed.connect(lambda _m, t=task: self._forget_task(t))
+        self._sub_tasks.append(task)
+        task.start()
+
+    def _on_external_subtitles_ready(
+        self,
+        subs: list[Path],
+        first_track: player_mod.SubtitleTrack | None,
+    ) -> None:
+        self._sub_paths = list(subs)
+        if self._sub_user_choice:
+            self._sync_subtitle_btn()
+            return
         if subs:
             self._sub_choice = 1
-            self._apply_subtitle(subs[0], auto=True)
-        elif usable_embedded:
-            self._sub_choice = 1
-            self._apply_embedded(usable_embedded[0], auto=True)
+            if first_track is not None:
+                self._apply_track(first_track, subs[0].name, auto=True)
+            else:
+                self._apply_subtitle(subs[0], auto=True)
         else:
+            self._set_sub_status("正在检测内嵌字幕…", "muted")
+            self._sync_subtitle_btn()
+
+    def _on_embedded_subtitles_ready(
+        self, embedded: list[player_mod.SubtitleTrack]
+    ) -> None:
+        usable = [track for track in embedded if track.ok]
+        errors = [track for track in embedded if not track.ok]
+        self._embedded_tracks = usable
+        self._embedded_errors = errors
+        if self._track is not None and self._track.ok:
+            # 外挂字幕已挂上，仅刷新可选数量提示，不重复打日志
+            self._apply_track(
+                self._track,
+                self._subtitle_label_at(self._sub_choice),
+                auto=self._sub_auto,
+                notify=False,
+            )
+        elif not self._sub_user_choice and self._sub_choice == 0 and usable:
+            self._sub_choice = 1
+            self._apply_embedded(usable[0], auto=True)
+        elif not self._sub_user_choice and self._sub_choice == 0:
             self._track = None
             self.video.overlay.set_text("")
-            if embedded_errors:
+            if errors:
                 self._set_sub_status(
-                    f"内嵌字幕暂不支持显示：{embedded_errors[0].error}", "warn"
+                    f"内嵌字幕暂不支持显示：{errors[0].error}", "warn"
                 )
             else:
                 self._set_sub_status(
                     "未找到同名字幕（.ass / .ssa / .srt / .vtt / .sup）", "muted"
                 )
+            self._sync_subtitle_btn()
+        else:
             self._sync_subtitle_btn()
 
     def select_subtitle(self, index: int) -> None:
@@ -3068,23 +3439,55 @@ QLabel#playerMenuHint {{
             choice = int(index)
         except (TypeError, ValueError):
             return
+        if choice > 0 and choice > self._subtitle_total():
+            return
+        self._sub_user_choice = True
+        self._sub_choice = choice
         if choice <= 0:
-            self._sub_choice = 0
+            self._sub_auto = False
             self._track = None
             self.video.overlay.set_text("")
+            self.video.overlay.set_image(None)
             self._set_sub_status("字幕已关闭", "muted")
             self._sync_subtitle_btn()
             return
-        total = self._subtitle_total()
-        if choice > total:
-            return
-        self._sub_choice = choice
         external = len(self._sub_paths)
         if choice <= external:
-            self._apply_subtitle(self._sub_paths[choice - 1])
+            self._start_track_load(self._sub_paths[choice - 1], choice, self._load_gen)
         else:
             embedded = self._embedded_tracks[choice - external - 1]
             self._apply_embedded(embedded)
+
+    def _start_track_load(self, path: Path, choice: int, gen: int) -> None:
+        """后台解析选中的外挂字幕（大的 SUP / ASS 不阻塞界面）。"""
+        task = Task(lambda: player_mod.load_track(path))
+
+        def on_done(track) -> None:
+            if (
+                self._closed
+                or gen != self._load_gen
+                or choice != self._sub_choice
+                or not self._sub_user_choice
+            ):
+                return
+            self._apply_track(track, path.name, auto=False)
+
+        task.finished.connect(on_done)
+        task.failed.connect(
+            lambda message: self.console.write(f"字幕加载失败：{message}", "warn")
+        )
+        task.finished.connect(lambda _v, t=task: self._forget_task(t))
+        task.failed.connect(lambda _m, t=task: self._forget_task(t))
+        self._sub_tasks.append(task)
+        self._track = None
+        self._sub_auto = False
+        self._cached_image_cue = None
+        self._cached_image = None
+        self.video.overlay.set_text("")
+        self.video.overlay.set_image(None)
+        self._set_sub_status(f"正在加载字幕：{path.name}…", "muted")
+        self._sync_subtitle_btn()
+        task.start()
 
     def _subtitle_extra_text(self) -> str:
         external = len(self._sub_paths)
@@ -3110,15 +3513,19 @@ QLabel#playerMenuHint {{
         label: str,
         *,
         auto: bool = False,
+        notify: bool = True,
     ) -> None:
         label = str(label or "").strip() or track.path.name
         self._track = track if track.ok else None
+        self._sub_auto = bool(auto)
         self._cached_image_cue = None
         self._cached_image = None
         if not track.ok:
             self._set_sub_status(f"字幕解析失败：{label}", "warn")
-            self.console.write(f"字幕解析失败：{label}：{track.error}", "warn")
+            if notify:
+                self.console.write(f"字幕解析失败：{label}：{track.error}", "warn")
             self.video.overlay.set_text("")
+            self.video.overlay.set_image(None)
             self._sync_subtitle_btn()
             return
         extra = self._subtitle_extra_text()
@@ -3128,10 +3535,11 @@ QLabel#playerMenuHint {{
             f"{prefix}：{label}（{kind} · {track.cue_count} 条）{extra}",
             "ok",
         )
-        self.console.write(
-            f"{prefix}字幕：{label}（{kind} · {track.cue_count} 条）",
-            "ok",
-        )
+        if notify:
+            self.console.write(
+                f"{prefix}字幕：{label}（{kind} · {track.cue_count} 条）",
+                "ok",
+            )
         self._sync_subtitle_btn()
         self._update_subtitle(self.player.position() if self.player else 0)
 
@@ -3253,7 +3661,38 @@ QLabel#playerMenuHint {{
         self._fg_pacer.set_rate(self._speed)
         label = self._speed_label()
         self.speed_btn.setText(label)
-        self.speed_btn.setToolTip(f"播放倍速：{label}")
+        self.speed_btn.setToolTip(f"播放倍速：{label}（C 加速 / X 减速 / Z 重置）")
+
+    def _step_speed(self, direction: int) -> bool:
+        """在 SPEEDS 档位里切换到下一档（direction > 0 加速）/ 上一档（减速）。"""
+        current = float(self._speed)
+        rates = [rate for _label, rate in SPEEDS]
+        if direction > 0:
+            for rate in rates:
+                if rate > current + 1e-6:
+                    self.set_speed(rate)
+                    return True
+            return False
+        for rate in reversed(rates):
+            if rate < current - 1e-6:
+                self.set_speed(rate)
+                return True
+        return False
+
+    def speed_up(self) -> bool:
+        """C：加速到下一个倍速档位（最高 2.0x）。"""
+        return self._step_speed(1)
+
+    def speed_down(self) -> bool:
+        """X：减速到上一个倍速档位（最低 0.5x）。"""
+        return self._step_speed(-1)
+
+    def reset_speed(self) -> bool:
+        """Z：倍速重置为 1.0x。"""
+        if abs(float(self._speed) - 1.0) < 1e-6:
+            return False
+        self.set_speed(1.0)
+        return True
 
     def _on_volume_changed(self, value: int) -> None:
         if self.audio is not None:
@@ -3295,10 +3734,144 @@ QLabel#playerMenuHint {{
         if active and self._video_path is not None:
             self._on_user_activity()
 
+    # ------------------------------------------------------------------ 书签
+
+    def current_position_ms(self) -> int:
+        """当前播放位置（毫秒）；尚未出帧时退回进度条当前位置。"""
+        if self.player is None or self._play_state in ("loading", "idle", "error"):
+            return max(0, int(self.seek_slider.value()))
+        try:
+            return max(0, int(self.player.position() or 0))
+        except Exception:  # noqa: BLE001 - 后端异常时退回进度条
+            return max(0, int(self.seek_slider.value()))
+
+    def bookmark_meta(self) -> dict:
+        """当前视频用于书签分组的元信息：动漫 / 季 / 集 / 作品 id。"""
+        meta = dict(self._work_meta or {})
+        path = self._video_path
+        anime = str(meta.get("anime") or "").strip()
+        if not anime:
+            if self._work_title.strip():
+                anime = self._work_title.strip()
+            elif path is not None:
+                anime = path.parent.name or path.stem
+        season = str(meta.get("season") or "").strip() or "正片"
+        try:
+            season_index = max(0, int(meta.get("season_index") or 0))
+        except (TypeError, ValueError):
+            season_index = 0
+        episode = self._current_episode_label().strip()
+        if not episode or episode == "当前视频":
+            episode = path.name if path is not None else ""
+        return {
+            "anime": anime,
+            "season": season,
+            "season_index": season_index,
+            "episode": episode,
+            "work_id": self._work_id or str(meta.get("work_id") or ""),
+        }
+
+    def refresh_bookmarks(self) -> None:
+        """重新读取当前视频的书签并刷新进度条刻度（换集 / 外部增删改后调用）。"""
+        if self._video_path is None:
+            self.seek_slider.set_bookmarks([])
+            self._hide_bookmark_tip()
+            return
+        items = self.bookmarks.bookmarks_for_video(str(self._video_path))
+        self.seek_slider.set_bookmarks(items)
+        self._hide_bookmark_tip()
+
+    def pause_for_dialog(self) -> bool:
+        """模态窗口打开前暂停正在播放的视频，返回关闭后是否需要恢复播放。"""
+        if self.player is None:
+            return False
+        playing = self._play_state == "playing" or (
+            self.player.playbackState()
+            == QMediaPlayer.PlaybackState.PlayingState
+        )
+        if playing:
+            self.player.pause()
+            self._set_play_state("paused")
+        return playing
+
+    def resume_after_dialog(self, was_playing: bool) -> None:
+        """模态窗口关闭后恢复此前的播放状态（原本暂停则保持暂停）。"""
+        if was_playing and self.player is not None:
+            self.player.play()
+
+    def open_bookmark_dialog(self) -> None:
+        """弹出「添加书签」窗口：锁定当前视频与时间点，填写标签与说明备注。"""
+        if not self._available or self.player is None:
+            self.console.write("添加书签失败：内置播放器不可用（缺少 QtMultimedia）。", "warn")
+            return
+        if self._video_path is None:
+            self.console.write("请先打开视频再添加书签。", "warn")
+            return
+        if self._play_state in ("loading", "idle", "error"):
+            self.console.write("视频尚未加载完成，暂时不能添加书签。", "warn")
+            return
+        self._on_user_activity()
+        was_playing = self.pause_for_dialog()
+        position = self.current_position_ms()
+        if self._duration_ms:
+            position = min(position, self._duration_ms)
+        meta = self.bookmark_meta()
+        dialog = BookmarkEditDialog(
+            self.bookmarks,
+            self,
+            video_path=str(self._video_path),
+            position_ms=position,
+            meta=meta,
+        )
+        try:
+            accepted = dialog.exec() == BookmarkEditDialog.DialogCode.Accepted
+        finally:
+            self.resume_after_dialog(was_playing)
+        if not accepted:
+            return
+        result = dialog.result_bookmark or {}
+        clock = str(result.get("clock_text") or bookmarks_mod.format_clock(position))
+        tags = " / ".join(result.get("tags") or [])
+        self.console.write(
+            f"已添加书签：{meta.get('anime') or ''} {meta.get('episode') or ''} · {clock}"
+            + (f" · {tags}" if tags else ""),
+            "ok",
+        )
+        self.refresh_bookmarks()
+        self.bookmarks_changed.emit()
+
+    def _on_bookmark_hovered(self, bookmark, x_local: float) -> None:
+        """鼠标悬浮到进度条书签刻度上：在刻度上方显示标签 / 备注 / 时间点详情。"""
+        if bookmark is None or not self._hud_visible:
+            self._hide_bookmark_tip()
+            return
+        self.bookmark_tip.set_bookmark(bookmark)
+        viewport = self.video.viewport()
+        tip = self.bookmark_tip
+        tip.adjustSize()
+        origin = self.seek_slider.mapTo(viewport, QPoint(int(round(float(x_local))), 0))
+        x = origin.x() - tip.width() // 2
+        x = max(8, min(max(8, viewport.width() - tip.width() - 8), x))
+        y = origin.y() - tip.height() - 10
+        if y < 8:
+            y = origin.y() + self.seek_slider.height() + 6
+        tip.move(int(x), int(y))
+        tip.show()
+        tip.raise_()
+
+    def _hide_bookmark_tip(self) -> None:
+        tip = getattr(self, "bookmark_tip", None)
+        if tip is not None and tip.isVisible():
+            tip.hide()
+
     # ------------------------------------------------------------------ 键盘快捷键
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         key = event.key()
+        plain = not (
+            event.modifiers()
+            & ~(Qt.KeyboardModifier.NoModifier | Qt.KeyboardModifier.KeypadModifier)
+        )
         handled = True
         if key == Qt.Key.Key_Space:
             self.play_pause()
@@ -3310,8 +3883,24 @@ QLabel#playerMenuHint {{
             self.volume_slider.setValue(self.volume_slider.value() + 5)
         elif key == Qt.Key.Key_Down:
             self.volume_slider.setValue(self.volume_slider.value() - 5)
-        elif key == Qt.Key.Key_M:
+        elif key == Qt.Key.Key_M and plain:
             self.mute_btn.toggle()
+        elif key == Qt.Key.Key_F and plain:
+            self._toggle_fullscreen()
+        elif key == Qt.Key.Key_Escape and self._fullscreen_ui:
+            self.fullscreen_requested.emit(False)
+        elif key == Qt.Key.Key_N and plain:
+            self.next_episode()
+        elif key == Qt.Key.Key_P and plain:
+            self.previous_episode()
+        elif key == Qt.Key.Key_C and plain:
+            self.speed_up()
+        elif key == Qt.Key.Key_X and plain:
+            self.speed_down()
+        elif key == Qt.Key.Key_Z and plain:
+            self.reset_speed()
+        elif key == Qt.Key.Key_T and plain:
+            self.open_bookmark_dialog()
         else:
             handled = False
         if handled:
@@ -3484,6 +4073,8 @@ QLabel#playerMenuHint {{
         # 关闭后播放器 stop() 仍可能排队发 positionChanged(0) / stateChanged：
         # 必须先标记已关闭，否则会把刚保存的进度覆盖成 0
         self._closed = True
+        self._sub_cancel.set()
+        self._load_gen += 1
         if self.video.sr_surface is not None:
             self.video.sr_surface.clear()
         if self.player is not None:

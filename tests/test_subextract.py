@@ -515,10 +515,10 @@ class TestToolChainAndCli(_Tmp):
                 "split",
                 "subcheck",
                 "subextract",
-                "cleanup",
                 "anime",
                 "library",
                 "warehouse",
+                "bookmarks",
             ],
         )
         spec = app_mod.find("subextract")

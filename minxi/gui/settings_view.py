@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -70,6 +71,66 @@ def _rule(parent: QWidget) -> QFrame:
     return line
 
 
+def _field_label(text: str, parent: QWidget) -> QLabel:
+    """表单字段标签：弱化颜色 + 小字号，统一左列节奏。"""
+    label = QLabel(text, parent)
+    label.setObjectName("fieldCaption")
+    return label
+
+
+def _settings_card(
+    parent: QWidget, title: str, subtitle: str = ""
+) -> tuple[QFrame, QVBoxLayout]:
+    """设置页分组卡片：左侧强调条 + 标题 + 一行副标题，正文由调用方填入。"""
+    card = QFrame(parent)
+    card.setObjectName("settingsCard")
+    box = QVBoxLayout(card)
+    box.setContentsMargins(18, 15, 18, 17)
+    box.setSpacing(12)
+
+    head = QVBoxLayout()
+    head.setContentsMargins(0, 0, 0, 0)
+    head.setSpacing(3)
+    title_row = QHBoxLayout()
+    title_row.setContentsMargins(0, 0, 0, 0)
+    title_row.setSpacing(8)
+    accent = QFrame(card)
+    accent.setObjectName("cardAccent")
+    accent.setFixedSize(3, 14)
+    title_row.addWidget(accent, 0, Qt.AlignmentFlag.AlignVCenter)
+    label = QLabel(title, card)
+    label.setProperty("role", "cardTitle")
+    title_row.addWidget(label, 0, Qt.AlignmentFlag.AlignVCenter)
+    title_row.addStretch(1)
+    head.addLayout(title_row)
+    if subtitle:
+        sub = QLabel(subtitle, card)
+        sub.setProperty("role", "cardSub")
+        sub.setWordWrap(True)
+        head.addWidget(sub)
+    box.addLayout(head)
+    return card, box
+
+
+def _action_button(parent: QWidget, text: str, tooltip: str = "") -> QPushButton:
+    """输入框右侧的次级操作按钮：紧凑、手型光标、统一提示。"""
+    button = QPushButton(text, parent)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    if tooltip:
+        button.setToolTip(tooltip)
+    set_variant(button, "soft")
+    return button
+
+
+def _checkbox_row(parent: QWidget, checkbox: QCheckBox) -> QHBoxLayout:
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(0)
+    row.addWidget(checkbox, 0)
+    row.addStretch(1)
+    return row
+
+
 class SettingsView(QWidget):
     # 播放器设置里的观看历史开关 / 上限改动已生效（主窗口据此刷新观看历史条与进度显示）
     watch_changed = Signal()
@@ -102,38 +163,27 @@ class SettingsView(QWidget):
         body = QWidget()
         body.setObjectName("settingsBody")
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(10)
+        layout.setContentsMargins(0, 0, 0, 6)
+        layout.setSpacing(14)
 
-        layout.addWidget(
-            page_header(
-                "设置",
-                "界面大小、在线 AI 服务、文件位置、播放器与 BT 下载器；界面大小点选即保存、"
-                "重启后生效，日志目录保存后立即生效。",
-            )
-        )
+        layout.addWidget(page_header("设置", "所有改动离开本页时自动保存。"))
 
         # ---------------------------------------------------------- 界面大小
-        layout.addWidget(_section("界面大小", body))
-        layout.addWidget(
-            _hint(
-                "把整个界面等比例缩放：文字、按钮、图标、表格行高与间距一起变，最高 300%。\n"
-                "默认 100%，另有 125% / 150% / 175% / 200% / 250% / 300% 六档可选；"
-                "点选后立即保存并写入配置，重启 mx_anime_tool 后按新的大小打开。",
-                body,
-            )
+        scale_card, scale_box = _settings_card(
+            body, "界面大小", "整界面等比缩放：文字、按钮、图标与间距一起变，重启后生效。"
         )
-
-        self.scale_group = QButtonGroup(body)
+        self.scale_group = QButtonGroup(scale_card)
         self.scale_group.setExclusive(True)
         self.scale_buttons: dict[int, QPushButton] = {}
         scale_row = QHBoxLayout()
-        scale_row.setSpacing(6)
-        scale_row.addWidget(QLabel("界面缩放", body))
+        scale_row.setContentsMargins(0, 0, 0, 0)
+        scale_row.setSpacing(8)
+        scale_row.addWidget(_field_label("缩放档位", scale_card), 0, Qt.AlignmentFlag.AlignVCenter)
         for percent in config_mod.UI_SCALES:
             is_default = percent == config_mod.UI_SCALE_DEFAULT
-            button = QPushButton(f"{percent}%", body)
+            button = QPushButton(f"{percent}%", scale_card)
             button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
             set_variant(button, "pill")
             button.setToolTip(
                 "默认大小"
@@ -147,257 +197,292 @@ class SettingsView(QWidget):
             self.scale_buttons[percent] = button
             scale_row.addWidget(button)
         scale_row.addStretch(1)
-        layout.addLayout(scale_row)
+        scale_box.addLayout(scale_row)
 
-        # 当前生效 / 已保存说明与「立即重启」同排靠左：300% 放大后首屏也能直接点到重启
-        self.scale_current = QLabel("", body)
+        # 当前生效 / 已保存说明与「立即重启」同排靠左：放大后首屏也能直接点到重启
+        self.scale_current = QLabel("", scale_card)
         self.scale_current.setProperty("role", "hint")
-        self.scale_restart_btn = QPushButton("立即重启", body)
-        self.scale_restart_btn.setToolTip("关闭当前窗口并按新的界面大小重新打开 mx_anime_tool")
+        self.scale_restart_btn = _action_button(
+            scale_card,
+            "立即重启",
+            "关闭当前窗口并按新的界面大小重新打开 mx_anime_tool",
+        )
+        set_variant(self.scale_restart_btn, "primary")
         self.scale_restart_btn.clicked.connect(self._restart_now)
         scale_status_row = QHBoxLayout()
-        scale_status_row.setSpacing(8)
+        scale_status_row.setContentsMargins(0, 0, 0, 0)
+        scale_status_row.setSpacing(10)
         scale_status_row.addWidget(self.scale_current, 0, Qt.AlignmentFlag.AlignVCenter)
         scale_status_row.addWidget(self.scale_restart_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         scale_status_row.addStretch(1)
-        layout.addLayout(scale_status_row)
+        scale_box.addLayout(scale_status_row)
 
-        self.scale_note = QLabel("", body)
+        self.scale_note = QLabel("", scale_card)
         self.scale_note.setObjectName("restartHint")
         self.scale_note.setWordWrap(True)
-        layout.addWidget(self.scale_note)
+        scale_box.addWidget(self.scale_note)
         self.scale_note.hide()
         self.scale_restart_btn.hide()
+        layout.addWidget(scale_card)
 
         # ---------------------------------------------------------- AI 服务
-        layout.addWidget(_rule(body))
-        layout.addWidget(_section("在线 AI 服务", body))
-        layout.addWidget(
-            _hint(
-                "用于「AI 匹配」：规则没能判断的字幕与视频对应关系，交给模型裁决。\n"
-                "任何 OpenAI 兼容接口都可用；下面几个是常用预设，点一下就会填好地址与模型。",
-                body,
-            )
+        ai_card, ai_box = _settings_card(
+            body, "在线 AI 服务", "用于字幕「AI 匹配」，兼容任意 OpenAI 接口。"
         )
 
         preset_row = QHBoxLayout()
-        preset_row.setSpacing(6)
-        preset_row.addWidget(QLabel("常用预设", body))
+        preset_row.setContentsMargins(0, 0, 0, 0)
+        preset_row.setSpacing(8)
+        preset_row.addWidget(_field_label("常用预设", ai_card), 0, Qt.AlignmentFlag.AlignVCenter)
         for name, base_url, model in PRESETS:
-            btn = QPushButton(name, body)
+            btn = QPushButton(name, ai_card)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setToolTip(f"{base_url}\n{model}")
-            btn.clicked.connect(lambda _checked=False, b=base_url, m=model: self._apply_preset(b, m))
+            set_variant(btn, "pill")
+            btn.clicked.connect(
+                lambda _checked=False, b=base_url, m=model: self._apply_preset(b, m)
+            )
             preset_row.addWidget(btn)
         preset_row.addStretch(1)
-        layout.addLayout(preset_row)
+        ai_box.addLayout(preset_row)
 
-        self.base_edit = QLineEdit(body)
+        self.base_edit = QLineEdit(ai_card)
         self.base_edit.setPlaceholderText("例如 https://api.deepseek.com/v1")
         self.base_edit.setText(cfg.llm_base_url)
 
-        self.model_edit = QLineEdit(body)
+        self.model_edit = QLineEdit(ai_card)
         self.model_edit.setPlaceholderText("例如 deepseek-chat")
         self.model_edit.setText(cfg.llm_model)
 
-        self.key_edit = QLineEdit(body)
+        self.key_edit = QLineEdit(ai_card)
         self.key_edit.setPlaceholderText("sk-...")
         self.key_edit.setText(cfg.llm_api_key)
         self.key_edit.setEchoMode(QLineEdit.Password)
 
-        self.show_key = QCheckBox("显示", body)
+        self.show_key = QCheckBox("显示", ai_card)
+        self.show_key.setCursor(Qt.CursorShape.PointingHandCursor)
         self.show_key.toggled.connect(self._toggle_key)
 
         key_row = QHBoxLayout()
-        key_row.setSpacing(6)
+        key_row.setContentsMargins(0, 0, 0, 0)
+        key_row.setSpacing(8)
         key_row.addWidget(self.key_edit, 1)
-        key_row.addWidget(self.show_key)
+        key_row.addWidget(self.show_key, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.max_items = NoWheelSpinBox(body)
+        self.max_items = NoWheelSpinBox(ai_card)
         self.max_items.setRange(5, 300)
-        self.max_items.setMaximumWidth(90)
+        self.max_items.setFixedWidth(96)
         self.max_items.setValue(max(5, min(300, cfg.llm_max_items)))
         self.max_items.setToolTip("单次最多把多少条待定项送给模型")
 
         max_row = QHBoxLayout()
-        max_row.setSpacing(6)
+        max_row.setContentsMargins(0, 0, 0, 0)
+        max_row.setSpacing(8)
         max_row.addWidget(self.max_items)
-        max_row.addWidget(QLabel("条待定项", body))
+        max_row.addWidget(QLabel("条 / 批", ai_card), 0, Qt.AlignmentFlag.AlignVCenter)
         max_row.addStretch(1)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
-        grid.addWidget(QLabel("接口地址", body), 0, 0)
-        grid.addWidget(self.base_edit, 0, 1, 1, 2)
-        grid.addWidget(QLabel("模型名称", body), 1, 0)
-        grid.addWidget(self.model_edit, 1, 1, 1, 2)
-        grid.addWidget(QLabel("API Key", body), 2, 0)
-        grid.addLayout(key_row, 2, 1, 1, 2)
-        grid.addWidget(QLabel("单批上限", body), 3, 0)
-        grid.addLayout(max_row, 3, 1, 1, 2)
-        grid.setColumnStretch(1, 1)
-        layout.addLayout(grid)
+        ai_grid = QGridLayout()
+        ai_grid.setContentsMargins(0, 2, 0, 0)
+        ai_grid.setHorizontalSpacing(14)
+        ai_grid.setVerticalSpacing(10)
+        ai_grid.addWidget(_field_label("接口地址", ai_card), 0, 0)
+        ai_grid.addWidget(self.base_edit, 0, 1, 1, 2)
+        ai_grid.addWidget(_field_label("模型名称", ai_card), 1, 0)
+        ai_grid.addWidget(self.model_edit, 1, 1, 1, 2)
+        ai_grid.addWidget(_field_label("API Key", ai_card), 2, 0)
+        ai_grid.addLayout(key_row, 2, 1, 1, 2)
+        ai_grid.addWidget(_field_label("单批上限", ai_card), 3, 0)
+        ai_grid.addLayout(max_row, 3, 1, 1, 2)
 
-        layout.addWidget(
-            _hint(
-                "优先级：环境变量 MINXI_LLM_API_KEY > 这里的输入框。"
-                "填在框里的密钥以明文保存在本机配置文件，仅此一台机器使用。",
-                body,
-            )
+        self.test_btn = _action_button(
+            ai_card,
+            "测试AI连接",
+            "用当前填写的接口地址、模型与 API Key 发送一个 1 token 的请求，验证服务是否连通",
+        )
+        set_variant(self.test_btn, "primary")
+        self.test_btn.clicked.connect(self.test)
+        self.ai_status = QLabel("", ai_card)
+        self.ai_status.setWordWrap(True)
+        self.ai_status.setProperty("role", "hint")
+        self.ai_status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        # 长错误信息只在本行内折行，不把设置页横向撑宽
+        self.ai_status.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
 
-        # ---------------------------------------------------------- 文件位置
-        layout.addWidget(_rule(body))
-        layout.addWidget(_section("文件位置", body))
+        ai_action_row = QHBoxLayout()
+        ai_action_row.setContentsMargins(0, 2, 0, 0)
+        ai_action_row.setSpacing(10)
+        ai_action_row.addWidget(self.test_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        ai_action_row.addWidget(self.ai_status, 1, Qt.AlignmentFlag.AlignVCenter)
+        ai_grid.addLayout(ai_action_row, 4, 1, 1, 2)
+        ai_grid.setColumnStretch(1, 1)
+        ai_box.addLayout(ai_grid)
+        ai_box.addWidget(
+            _hint("密钥以明文保存在本机配置；环境变量 MINXI_LLM_API_KEY 优先。", ai_card)
+        )
+        layout.addWidget(ai_card)
 
-        self.log_edit = QLineEdit(body)
+        # ---------------------------------------------------------- 文件位置
+        pos_card, pos_box = _settings_card(
+            body, "文件位置", "日志目录自动保存后立即生效；配置文件迁移需重启。"
+        )
+
+        self.log_edit = QLineEdit(pos_card)
         self.log_edit.setPlaceholderText(str(logfile.default_log_dir()))
         self.log_edit.setText(cfg.log_dir)
-
-        log_browse = QPushButton("浏览…", body)
+        log_browse = _action_button(pos_card, "浏览…", "选择日志输出目录")
         log_browse.clicked.connect(self._pick_log_dir)
-        log_open = QPushButton("打开", body)
-        log_open.setToolTip("在资源管理器中打开日志目录")
+        log_open = _action_button(pos_card, "打开", "在资源管理器中打开日志目录")
         log_open.clicked.connect(self._open_log_dir)
 
         log_row = QHBoxLayout()
-        log_row.setSpacing(6)
+        log_row.setContentsMargins(0, 0, 0, 0)
+        log_row.setSpacing(8)
         log_row.addWidget(self.log_edit, 1)
         log_row.addWidget(log_browse)
         log_row.addWidget(log_open)
 
-        self.cfg_edit = QLineEdit(body)
+        self.cfg_edit = QLineEdit(pos_card)
         self.cfg_edit.setText(str(config_mod.config_path()))
 
-        cfg_browse = QPushButton("更改…", body)
-        cfg_browse.setToolTip("选择另一个位置存放 config.json")
+        cfg_browse = _action_button(pos_card, "更改…", "选择另一个位置存放 config.json")
         cfg_browse.clicked.connect(self._pick_config_path)
-        cfg_open = QPushButton("打开", body)
-        cfg_open.setToolTip("在资源管理器中定位当前配置文件")
+        self.cfg_apply_btn = _action_button(
+            pos_card,
+            "迁移…",
+            "把配置文件迁移到上面的路径（确认后立即执行，重启软件后生效）",
+        )
+        self.cfg_apply_btn.setEnabled(False)
+        self.cfg_apply_btn.clicked.connect(self._apply_config_path)
+        self.cfg_edit.textChanged.connect(self._sync_cfg_apply_btn)
+        cfg_open = _action_button(pos_card, "打开", "在资源管理器中定位当前配置文件")
         cfg_open.clicked.connect(self._open_config_dir)
 
         cfg_row = QHBoxLayout()
-        cfg_row.setSpacing(6)
+        cfg_row.setContentsMargins(0, 0, 0, 0)
+        cfg_row.setSpacing(8)
         cfg_row.addWidget(self.cfg_edit, 1)
         cfg_row.addWidget(cfg_browse)
+        cfg_row.addWidget(self.cfg_apply_btn)
         cfg_row.addWidget(cfg_open)
 
-        pos_grid = QGridLayout()
-        pos_grid.setHorizontalSpacing(10)
-        pos_grid.setVerticalSpacing(8)
-        pos_grid.addWidget(QLabel("日志目录", body), 0, 0)
-        pos_grid.addLayout(log_row, 0, 1)
-        pos_grid.addWidget(QLabel("配置文件", body), 1, 0)
-        pos_grid.addLayout(cfg_row, 1, 1)
-        pos_grid.setColumnStretch(1, 1)
-        layout.addLayout(pos_grid)
-
-        self.log_default_hint = _hint("", body)
-        layout.addWidget(self.log_default_hint)
-        layout.addWidget(
-            _hint(
-                "日志每天一个文件（minxi-20261209.log），保存后立即生效。"
-                "配置文件改到别处需要重启软件才生效，旧文件不会被删除。",
-                body,
-            )
-        )
-
-        self.restart_hint = QLabel("", body)
+        self.log_default_hint = _hint("", pos_card)
+        self.restart_hint = QLabel("", pos_card)
         self.restart_hint.setObjectName("restartHint")
         self.restart_hint.setWordWrap(True)
         self.restart_hint.hide()
-        layout.addWidget(self.restart_hint)
+
+        pos_grid = QGridLayout()
+        pos_grid.setContentsMargins(0, 2, 0, 0)
+        pos_grid.setHorizontalSpacing(14)
+        pos_grid.setVerticalSpacing(10)
+        pos_grid.addWidget(_field_label("日志目录", pos_card), 0, 0)
+        pos_grid.addLayout(log_row, 0, 1)
+        pos_grid.addWidget(_field_label("配置文件", pos_card), 1, 0)
+        pos_grid.addLayout(cfg_row, 1, 1)
+        pos_grid.addWidget(self.log_default_hint, 2, 1)
+        pos_grid.setColumnStretch(1, 1)
+        pos_box.addLayout(pos_grid)
+        pos_box.addWidget(self.restart_hint)
+        layout.addWidget(pos_card)
 
         # ---------------------------------------------------------- 动漫管理
-        layout.addWidget(_rule(body))
-        layout.addWidget(_section("动漫管理", body))
-        layout.addWidget(
-            _hint(
-                "「动漫管理」页使用的番剧 / 剧场版根目录与索引文件位置，只在这里配置。\n"
-                "扫描是只读的；构建索引与拉取元数据会写入独立的 JSON 文件（不存进 config.json）。",
-                body,
-            )
+        lib_card, lib_box = _settings_card(
+            body, "动漫管理", "「动漫管理」页使用的番剧 / 剧场版根目录与索引文件。"
         )
 
-        self.lib_tv_edit = QLineEdit(body)
+        self.lib_tv_edit = QLineEdit(lib_card)
         self.lib_tv_edit.setPlaceholderText("例如 E:\\anime\\B番剧")
         self.lib_tv_edit.setText(cfg.library_tv_root)
         self.lib_tv_edit.setClearButtonEnabled(True)
-        lib_tv_browse = QPushButton("浏览…", body)
+        lib_tv_browse = _action_button(lib_card, "浏览…", "选择番剧根目录")
         lib_tv_browse.clicked.connect(
             lambda _checked=False: self._pick_library_dir(self.lib_tv_edit, "选择番剧根目录")
         )
         lib_tv_row = QHBoxLayout()
-        lib_tv_row.setSpacing(6)
+        lib_tv_row.setContentsMargins(0, 0, 0, 0)
+        lib_tv_row.setSpacing(8)
         lib_tv_row.addWidget(self.lib_tv_edit, 1)
         lib_tv_row.addWidget(lib_tv_browse)
 
-        self.lib_movie_edit = QLineEdit(body)
+        self.lib_movie_edit = QLineEdit(lib_card)
         self.lib_movie_edit.setPlaceholderText("例如 E:\\anime\\A剧场版")
         self.lib_movie_edit.setText(cfg.library_movie_root)
         self.lib_movie_edit.setClearButtonEnabled(True)
-        lib_movie_browse = QPushButton("浏览…", body)
+        lib_movie_browse = _action_button(lib_card, "浏览…", "选择剧场版根目录")
         lib_movie_browse.clicked.connect(
-            lambda _checked=False: self._pick_library_dir(self.lib_movie_edit, "选择剧场版根目录")
+            lambda _checked=False: self._pick_library_dir(
+                self.lib_movie_edit, "选择剧场版根目录"
+            )
         )
         lib_movie_row = QHBoxLayout()
-        lib_movie_row.setSpacing(6)
+        lib_movie_row.setContentsMargins(0, 0, 0, 0)
+        lib_movie_row.setSpacing(8)
         lib_movie_row.addWidget(self.lib_movie_edit, 1)
         lib_movie_row.addWidget(lib_movie_browse)
 
-        self.lib_index_edit = QLineEdit(body)
+        self.lib_index_edit = QLineEdit(lib_card)
         self.lib_index_edit.setPlaceholderText(str(library_mod.default_index_path()))
         self.lib_index_edit.setText(cfg.library_index_path)
         self.lib_index_edit.setClearButtonEnabled(True)
-        lib_index_browse = QPushButton("浏览…", body)
-        lib_index_browse.setToolTip("选择索引 JSON 的存放位置（默认放在程序数据目录）")
+        lib_index_browse = _action_button(
+            lib_card, "浏览…", "选择索引 JSON 的存放位置（默认放在程序数据目录）"
+        )
         lib_index_browse.clicked.connect(self._pick_library_index)
         lib_index_row = QHBoxLayout()
-        lib_index_row.setSpacing(6)
+        lib_index_row.setContentsMargins(0, 0, 0, 0)
+        lib_index_row.setSpacing(8)
         lib_index_row.addWidget(self.lib_index_edit, 1)
         lib_index_row.addWidget(lib_index_browse)
 
         lib_grid = QGridLayout()
-        lib_grid.setHorizontalSpacing(10)
-        lib_grid.setVerticalSpacing(8)
-        lib_grid.addWidget(QLabel("番剧根目录", body), 0, 0)
+        lib_grid.setContentsMargins(0, 2, 0, 0)
+        lib_grid.setHorizontalSpacing(14)
+        lib_grid.setVerticalSpacing(10)
+        lib_grid.addWidget(_field_label("番剧根目录", lib_card), 0, 0)
         lib_grid.addLayout(lib_tv_row, 0, 1)
-        lib_grid.addWidget(QLabel("剧场版根目录", body), 1, 0)
+        lib_grid.addWidget(_field_label("剧场版根目录", lib_card), 1, 0)
         lib_grid.addLayout(lib_movie_row, 1, 1)
-        lib_grid.addWidget(QLabel("索引文件位置", body), 2, 0)
+        lib_grid.addWidget(_field_label("索引文件位置", lib_card), 2, 0)
         lib_grid.addLayout(lib_index_row, 2, 1)
         lib_grid.setColumnStretch(1, 1)
-        layout.addLayout(lib_grid)
-        layout.addWidget(
+        lib_box.addLayout(lib_grid)
+        lib_box.addWidget(
             _hint(
                 f"索引文件留空则写到默认位置：{library_mod.default_index_path()}；"
-                "封面图片缓存在索引文件同一目录下的 covers 文件夹。",
-                body,
+                "封面图片缓存在同目录的 covers 文件夹。",
+                lib_card,
             )
         )
+        layout.addWidget(lib_card)
 
         # ---------------------------------------------------------- 播放器设置
-        layout.addWidget(_rule(body))
-        layout.addWidget(_section("播放器设置", body))
+        player_card, player_box = _settings_card(
+            body, "播放器设置", "续播、观看历史与画面增强。"
+        )
         # 配置键沿用 player_resume_last；界面用「播放进度」避免和「播放集数」混淆
-        self.player_resume_last = QCheckBox("自动跳转到上次播放进度", body)
+        self.player_resume_last = QCheckBox("自动跳转到上次播放进度", player_card)
+        self.player_resume_last.setCursor(Qt.CursorShape.PointingHandCursor)
         self.player_resume_last.setToolTip(
             "开启后：打开看过的视频会自动跳到上次退出的播放进度继续播放。\n"
             "关闭后：每次打开都从头开始播放（播放进度仍会记录，详情页仍显示上次进度）。"
         )
-        self.player_resume_episode = QCheckBox("自动跳转至上次播放集数", body)
+        self.player_resume_episode = QCheckBox("自动跳转至上次播放集数", player_card)
+        self.player_resume_episode.setCursor(Qt.CursorShape.PointingHandCursor)
         self.player_resume_episode.setToolTip(
             "开启后：在动漫仓库点「立即播放」时自动打开上次观看的那一集。\n"
             "关闭后：每次从作品详情点「立即播放」都从第 1 集开始（仍可在播放页内选集 / 切集；\n"
             "观看历史卡片是手动点选某一集，仍播放卡片上显示的那一集）。"
         )
-        self.player_save_history = QCheckBox("保存历史播放记录", body)
+        self.player_save_history = QCheckBox("保存历史播放记录", player_card)
+        self.player_save_history.setCursor(Qt.CursorShape.PointingHandCursor)
         self.player_save_history.setToolTip(
             "开启后：观看作品会记录到「动漫仓库」顶部的观看历史条（同一部作品只留一条，最近看的在最前）。\n"
             "关闭后：不再新增观看历史，也不再更新已有历史条目的进度；\n"
             "各视频的播放进度与续播仍照常记录（不受影响）。"
         )
-        # 勾选框各占一行、左对齐（与单行时一样只占文字宽度，不整行横拉）
         player_options = QVBoxLayout()
         player_options.setContentsMargins(0, 0, 0, 0)
         player_options.setSpacing(8)
@@ -406,39 +491,28 @@ class SettingsView(QWidget):
             self.player_resume_episode,
             self.player_save_history,
         ):
-            checkbox_row = QHBoxLayout()
-            checkbox_row.setContentsMargins(0, 0, 0, 0)
-            checkbox_row.setSpacing(0)
-            checkbox_row.addWidget(checkbox, 0)
-            checkbox_row.addStretch(1)
-            player_options.addLayout(checkbox_row)
+            player_options.addLayout(_checkbox_row(player_card, checkbox))
+        player_box.addLayout(player_options)
+        player_box.addWidget(_rule(player_card))
 
-        self.player_history_limit = NoWheelSpinBox(body)
+        self.player_history_limit = NoWheelSpinBox(player_card)
         self.player_history_limit.setRange(
             watch_mod.HISTORY_LIMIT_MIN, watch_mod.HISTORY_LIMIT_MAX
         )
         self.player_history_limit.setValue(watch_mod.HISTORY_LIMIT)
         self.player_history_limit.setSuffix(" 条")
-        self.player_history_limit.setMaximumWidth(110)
+        self.player_history_limit.setFixedWidth(104)
         self.player_history_limit.setToolTip(
             "观看历史最多保留多少部作品（同一部作品只占一条，新看的挤掉最旧的）。\n"
             f"默认 {watch_mod.HISTORY_LIMIT}，可填 {watch_mod.HISTORY_LIMIT_MIN}~"
             f"{watch_mod.HISTORY_LIMIT_MAX}；调小后立即裁掉超出部分。"
         )
-        history_row = QHBoxLayout()
-        history_row.setContentsMargins(0, 0, 0, 0)
-        history_row.setSpacing(8)
-        history_row.addWidget(QLabel("最大保存数量", body), 0)
-        history_row.addWidget(self.player_history_limit, 0)
-        history_row.addStretch(1)
-        player_options.addLayout(history_row)
-
         self.player_save_history.toggled.connect(self._sync_history_limit_enabled)
 
-        self.player_super_resolution = NoWheelComboBox(body)
+        self.player_super_resolution = NoWheelComboBox(player_card)
         for mode_value, mode_text in superres.MODES:
             self.player_super_resolution.addItem(mode_text, mode_value)
-        self.player_super_resolution.setMaximumWidth(110)
+        self.player_super_resolution.setFixedWidth(120)
         self.player_super_resolution.setToolTip(
             "内置播放器的 GPU 超分辨率（参考 PiliPlus 的 Anime4K 着色器链思路）：\n"
             "禁用：直接显示原始画面；\n"
@@ -446,18 +520,11 @@ class SettingsView(QWidget):
             "画质：高光钳制去光环 → Lanczos3 超采样 → 双尺度边缘自适应修复（GPU 占用更高）。\n"
             "没有 OpenGL 时自动退回 CPU 高质量缩放。"
         )
-        sr_row = QHBoxLayout()
-        sr_row.setContentsMargins(0, 0, 0, 0)
-        sr_row.setSpacing(8)
-        sr_row.addWidget(QLabel("超分辨率", body), 0)
-        sr_row.addWidget(self.player_super_resolution, 0)
-        sr_row.addStretch(1)
-        player_options.addLayout(sr_row)
 
-        self.player_frame_gen = NoWheelComboBox(body)
+        self.player_frame_gen = NoWheelComboBox(player_card)
         for mode_value, mode_text in framegen.MODES:
             self.player_frame_gen.addItem(mode_text, mode_value)
-        self.player_frame_gen.setMaximumWidth(110)
+        self.player_frame_gen.setFixedWidth(120)
         self.player_frame_gen.setToolTip(
             "内置播放器的实时补帧（参考 mpv + VapourSynth / Magpie 的实时管道约束）：\n"
             "禁用：直接按源帧率显示；\n"
@@ -466,10 +533,10 @@ class SettingsView(QWidget):
             "实时补帧需要等下一帧来配对，画面比声音晚约一个源帧间隔，"
             "播放仍以音频为主时钟；源帧率已达目标时自动直通。"
         )
-        self.player_frame_gen_fps = NoWheelComboBox(body)
+        self.player_frame_gen_fps = NoWheelComboBox(player_card)
         for fps in framegen.FPS_OPTIONS:
             self.player_frame_gen_fps.addItem(framegen.fps_label(fps), fps)
-        self.player_frame_gen_fps.setMaximumWidth(110)
+        self.player_frame_gen_fps.setFixedWidth(110)
         self.player_frame_gen_fps.setToolTip(
             "补帧的显示节奏上限：60 / 90 / 120 fps。\n"
             "源帧到达间隔已短于目标帧间隔时不再插帧（直通），避免白费 GPU 又多一帧延迟；"
@@ -477,179 +544,152 @@ class SettingsView(QWidget):
         )
         fg_row = QHBoxLayout()
         fg_row.setContentsMargins(0, 0, 0, 0)
-        fg_row.setSpacing(8)
-        fg_row.addWidget(QLabel("实时补帧", body), 0)
-        fg_row.addWidget(self.player_frame_gen, 0)
-        fg_row.addWidget(QLabel("目标帧率", body), 0)
-        fg_row.addWidget(self.player_frame_gen_fps, 0)
+        fg_row.setSpacing(10)
+        fg_row.addWidget(self.player_frame_gen, 0, Qt.AlignmentFlag.AlignVCenter)
+        fg_row.addWidget(_field_label("目标帧率", player_card), 0, Qt.AlignmentFlag.AlignVCenter)
+        fg_row.addWidget(self.player_frame_gen_fps, 0, Qt.AlignmentFlag.AlignVCenter)
         fg_row.addStretch(1)
-        player_options.addLayout(fg_row)
 
-        layout.addLayout(player_options)
-        layout.addWidget(
-            _hint(
-                "· 自动跳转到上次播放进度：打开看过的视频时接着上次的播放进度播放（按视频记忆，"
-                "临近结尾视为看完从头开始；关闭后从头播放，进度照常记录）。\n"
-                "· 自动跳转至上次播放集数：点「立即播放」时打开上次观看的那一集；"
-                "取消后每次都从第 1 集开始播放。\n"
-                "· 保存历史播放记录：是否记录「动漫仓库」顶部的观看历史条；关闭后不再新增 / 更新历史，"
-                "播放进度与续播照常记录。「最大保存数量」控制历史条最多保留多少部作品。\n"
-                "· 超分辨率：GPU 着色器实时放大并修复动画线条（高光钳制 → 超采样放大 → "
-                "边缘修复锐化，类似 PiliPlus 的 Anime4K 着色器链）。「效率」较轻量，「画质」"
-                "超采样与双尺度修复更强；输出窗口不大于源视频时只做高质量重采样与修复，不强行放大。"
-                "播放页底部工具栏的「超分」按钮也可随时切换，立即生效。\n"
-                "· 实时补帧：解码帧按 PTS 组成 (A, B) 配对，低延迟、最新优先，按目标帧率轮询"
-                "相位合成中间帧；「混合」最快，「光流」用 GPU 双向运动估计 + 运动补偿，"
-                "平移镜头下更清晰。目标帧率可选 60 / 90 / 120 fps，源帧率已达标时自动直通。"
-                "实时补帧必然带来约一个源帧间隔的配对等待延迟，播放以音频为主时钟；"
-                "播放页「补帧」按钮可随时切换并查看输入 / 输出帧率、晚到配对与估算延迟。",
-                body,
-            )
+        player_grid = QGridLayout()
+        player_grid.setContentsMargins(0, 0, 0, 0)
+        player_grid.setHorizontalSpacing(14)
+        player_grid.setVerticalSpacing(10)
+        player_grid.addWidget(_field_label("最大保存数量", player_card), 0, 0)
+        player_grid.addWidget(self.player_history_limit, 0, 1)
+        player_grid.addWidget(_field_label("超分辨率", player_card), 1, 0)
+        player_grid.addWidget(self.player_super_resolution, 1, 1)
+        player_grid.addWidget(_field_label("实时补帧", player_card), 2, 0)
+        player_grid.addLayout(fg_row, 2, 1)
+        player_grid.setColumnStretch(1, 1)
+        player_box.addLayout(player_grid)
+        player_box.addWidget(
+            _hint("「超分」「补帧」也可在播放页工具栏随时切换，立即生效。", player_card)
         )
+        layout.addWidget(player_card)
 
         # ---------------------------------------------------------- BT 下载器
-        layout.addWidget(_rule(body))
-        layout.addWidget(_section("动漫番剧下载 / BT 下载器", body))
-        layout.addWidget(
-            _hint(
-                "「动漫番剧搜索下载」用哪种方式下载：\n"
-                "· 内置下载器：mx_anime_tool 自己下载（纯标准库），进度、暂停、续传都在任务表里；\n"
-                "· 比特彗星：把 .torrent 文件或磁力链接交给本机安装的 BitComet。",
-                body,
-            )
+        bt_card, bt_box = _settings_card(
+            body,
+            "动漫番剧下载 · BT 下载器",
+            "内置下载器无需外部程序；使用 BitComet 时需指定安装目录。",
         )
 
-        self.engine_combo = NoWheelComboBox(body)
+        self.engine_combo = NoWheelComboBox(bt_card)
         self.engine_combo.addItem("内置下载器（无需外部程序）", btclient.ENGINE_BUILTIN)
         self.engine_combo.addItem("比特彗星 BitComet（外部程序）", btclient.ENGINE_BITCOMET)
         self.engine_combo.setToolTip("默认使用内置下载器；需要下载磁力链接时可切换为比特彗星")
 
-        self.bitcomet_edit = QLineEdit(body)
+        self.bitcomet_edit = QLineEdit(bt_card)
         self.bitcomet_edit.setPlaceholderText(
             "例如 C:\\Program Files\\BitComet（含 BitComet.exe 的文件夹）"
         )
         self.bitcomet_edit.setClearButtonEnabled(True)
-        bitcomet_browse = QPushButton("浏览…", body)
+        bitcomet_browse = _action_button(bt_card, "浏览…", "选择 BitComet 程序目录")
         bitcomet_browse.clicked.connect(self._pick_bitcomet_dir)
-        bitcomet_check = QPushButton("检测", body)
-        bitcomet_check.setToolTip("检查这个目录里有没有 BitComet.exe")
+        bitcomet_check = _action_button(bt_card, "检测", "检查这个目录里有没有 BitComet.exe")
         bitcomet_check.clicked.connect(self._check_bitcomet)
 
         bitcomet_row = QHBoxLayout()
-        bitcomet_row.setSpacing(6)
+        bitcomet_row.setContentsMargins(0, 0, 0, 0)
+        bitcomet_row.setSpacing(8)
         bitcomet_row.addWidget(self.bitcomet_edit, 1)
         bitcomet_row.addWidget(bitcomet_browse)
         bitcomet_row.addWidget(bitcomet_check)
 
-        self.anime_dir_edit = QLineEdit(body)
+        self.anime_dir_edit = QLineEdit(bt_card)
         self.anime_dir_edit.setPlaceholderText(str(btclient.default_download_dir()))
         self.anime_dir_edit.setClearButtonEnabled(True)
-        anime_browse = QPushButton("浏览…", body)
+        anime_browse = _action_button(bt_card, "浏览…", "选择动漫下载保存目录")
         anime_browse.clicked.connect(self._pick_anime_dir)
 
         anime_dir_row = QHBoxLayout()
-        anime_dir_row.setSpacing(6)
+        anime_dir_row.setContentsMargins(0, 0, 0, 0)
+        anime_dir_row.setSpacing(8)
         anime_dir_row.addWidget(self.anime_dir_edit, 1)
         anime_dir_row.addWidget(anime_browse)
 
-        self.bt_port = NoWheelSpinBox(body)
+        self.bt_port = NoWheelSpinBox(bt_card)
         self.bt_port.setRange(1024, 65535)
-        self.bt_port.setMaximumWidth(100)
+        self.bt_port.setFixedWidth(96)
         self.bt_port.setToolTip("内置下载器向 tracker 报告 / 监听的端口；被占用时换一个即可")
-        self.bt_max_peers = NoWheelSpinBox(body)
+        self.bt_max_peers = NoWheelSpinBox(bt_card)
         self.bt_max_peers.setRange(5, 200)
-        self.bt_max_peers.setMaximumWidth(90)
+        self.bt_max_peers.setFixedWidth(88)
         self.bt_max_peers.setToolTip("单个内置下载任务同时连接的节点上限")
 
         bt_row = QHBoxLayout()
-        bt_row.setSpacing(6)
-        bt_row.addWidget(QLabel("BT 端口", body))
-        bt_row.addWidget(self.bt_port)
-        bt_row.addSpacing(10)
-        bt_row.addWidget(QLabel("最大连接节点数", body))
-        bt_row.addWidget(self.bt_max_peers)
+        bt_row.setContentsMargins(0, 0, 0, 0)
+        bt_row.setSpacing(8)
+        bt_row.addWidget(_field_label("端口", bt_card), 0, Qt.AlignmentFlag.AlignVCenter)
+        bt_row.addWidget(self.bt_port, 0, Qt.AlignmentFlag.AlignVCenter)
+        bt_row.addSpacing(12)
+        bt_row.addWidget(
+            _field_label("最大连接节点数", bt_card), 0, Qt.AlignmentFlag.AlignVCenter
+        )
+        bt_row.addWidget(self.bt_max_peers, 0, Qt.AlignmentFlag.AlignVCenter)
         bt_row.addStretch(1)
 
-        self.bt_retries = NoWheelSpinBox(body)
+        self.bt_retries = NoWheelSpinBox(bt_card)
         self.bt_retries.setRange(0, 10)
         self.bt_retries.setSpecialValueText("不自动重试")
-        self.bt_retries.setMaximumWidth(110)
+        self.bt_retries.setFixedWidth(104)
         self.bt_retries.setToolTip("内置下载器失败后自动重新开始的次数；0 表示失败就停")
-        self.bt_retry_delay = NoWheelSpinBox(body)
+        self.bt_retry_delay = NoWheelSpinBox(bt_card)
         self.bt_retry_delay.setRange(1, 600)
         self.bt_retry_delay.setSuffix(" 秒")
-        self.bt_retry_delay.setMaximumWidth(96)
+        self.bt_retry_delay.setFixedWidth(94)
         self.bt_retry_delay.setToolTip("第 1 次重试前等待的秒数；第 n 次等 n 倍（5 秒、10 秒……）")
-        self.bt_notify = QCheckBox("下载失败时提醒（托盘通知 + 任务栏闪烁）", body)
+        self.bt_notify = QCheckBox("下载失败时提醒（托盘通知 + 任务栏闪烁）", bt_card)
+        self.bt_notify.setCursor(Qt.CursorShape.PointingHandCursor)
         self.bt_notify.setToolTip("自动重试用完后仍然失败时提醒；不勾也会在任务表里标红并写进终端")
 
         retry_row = QHBoxLayout()
-        retry_row.setSpacing(6)
-        retry_row.addWidget(QLabel("重试次数", body))
-        retry_row.addWidget(self.bt_retries)
-        retry_row.addSpacing(10)
-        retry_row.addWidget(QLabel("每次重试等待", body))
-        retry_row.addWidget(self.bt_retry_delay)
+        retry_row.setContentsMargins(0, 0, 0, 0)
+        retry_row.setSpacing(8)
+        retry_row.addWidget(_field_label("重试次数", bt_card), 0, Qt.AlignmentFlag.AlignVCenter)
+        retry_row.addWidget(self.bt_retries, 0, Qt.AlignmentFlag.AlignVCenter)
+        retry_row.addSpacing(12)
+        retry_row.addWidget(
+            _field_label("每次重试等待", bt_card), 0, Qt.AlignmentFlag.AlignVCenter
+        )
+        retry_row.addWidget(self.bt_retry_delay, 0, Qt.AlignmentFlag.AlignVCenter)
         retry_row.addStretch(1)
 
-        # 提醒勾选框单独一行：整行挤在一起会把设置页撑到 760 px 宽，界面放大后必然横向滚动
-        notify_row = QHBoxLayout()
-        notify_row.setSpacing(0)
-        notify_row.addWidget(self.bt_notify)
-        notify_row.addStretch(1)
-
+        # 提醒勾选框单独一行：避免把设置页撑宽
         retry_box = QVBoxLayout()
+        retry_box.setContentsMargins(0, 0, 0, 0)
         retry_box.setSpacing(8)
         retry_box.addLayout(retry_row)
-        retry_box.addLayout(notify_row)
+        retry_box.addLayout(_checkbox_row(bt_card, self.bt_notify))
+
+        self.bt_status = QLabel("", bt_card)
+        self.bt_status.setWordWrap(True)
+        self.bt_status.setProperty("role", "hint")
 
         bt_grid = QGridLayout()
-        bt_grid.setHorizontalSpacing(10)
-        bt_grid.setVerticalSpacing(8)
-        bt_grid.addWidget(QLabel("下载方式", body), 0, 0)
+        bt_grid.setContentsMargins(0, 2, 0, 0)
+        bt_grid.setHorizontalSpacing(14)
+        bt_grid.setVerticalSpacing(10)
+        bt_grid.addWidget(_field_label("下载方式", bt_card), 0, 0)
         bt_grid.addWidget(self.engine_combo, 0, 1)
-        bt_grid.addWidget(QLabel("BitComet 程序目录", body), 1, 0)
+        bt_grid.addWidget(_field_label("BitComet 程序目录", bt_card), 1, 0)
         bt_grid.addLayout(bitcomet_row, 1, 1)
-        bt_grid.addWidget(QLabel("下载保存目录", body), 2, 0)
+        bt_grid.addWidget(_field_label("下载保存目录", bt_card), 2, 0)
         bt_grid.addLayout(anime_dir_row, 2, 1)
-        bt_grid.addWidget(QLabel("内置下载器", body), 3, 0)
+        bt_grid.addWidget(_field_label("内置下载器", bt_card), 3, 0)
         bt_grid.addLayout(bt_row, 3, 1)
-        bt_grid.addWidget(QLabel("失败与提醒", body), 4, 0)
+        bt_grid.addWidget(_field_label("失败与重试", bt_card), 4, 0)
         bt_grid.addLayout(retry_box, 4, 1)
+        bt_grid.addWidget(self.bt_status, 5, 1)
         bt_grid.setColumnStretch(1, 1)
-        layout.addLayout(bt_grid)
-
-        self.bt_status = QLabel("", body)
-        self.bt_status.setWordWrap(True)
-        layout.addWidget(self.bt_status)
-        layout.addWidget(
-            _hint(
-                "BitComet 目录填安装文件夹（里面有 BitComet.exe）或直接填 exe 的完整路径，"
-                "保存前会检查一次。下载保存目录留空则用默认位置。\n"
-                "自动重试只对内置下载器生效：第 n 次重试前等待 n ×「每次重试等待」秒；"
-                "重试用完仍失败才提醒（任务表标红 + 托盘通知 + 任务栏闪烁）。",
-                body,
-            )
+        bt_box.addLayout(bt_grid)
+        bt_box.addWidget(
+            _hint("BitComet 目录需含 BitComet.exe；下载目录留空使用默认位置。", bt_card)
         )
         self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+        layout.addWidget(bt_card)
 
-        # ---------------------------------------------------------- 动作
-        self.save_btn = QPushButton("保存文件设置", body)
-        self.save_btn.setDefault(True)
-        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.save_btn.clicked.connect(self.save)
-        set_variant(self.save_btn, "primary")
-
-        self.test_btn = QPushButton("测试AI连接", body)
-        self.test_btn.clicked.connect(self.test)
-
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        actions.addWidget(self.save_btn)
-        actions.addWidget(self.test_btn)
-        actions.addStretch(1)
-        layout.addLayout(actions)
-
+        # ---------------------------------------------------------- 状态
         self._status_level = ""
         self._bt_level = ""
         self.status = QLabel("", body)
@@ -675,6 +715,7 @@ class SettingsView(QWidget):
         outer.setSpacing(0)
         outer.addWidget(scroll)
 
+        self._ai_level = ""
         self.reload()
 
     # ------------------------------------------------------------------ 状态
@@ -845,6 +886,8 @@ class SettingsView(QWidget):
         source, note = config_mod.config_source()
         editable = source != "env"
         self.cfg_edit.setReadOnly(not editable)
+        self._sync_cfg_apply_btn()
+        self._set_ai_status("", "")
         if note:
             self.cfg_edit.setToolTip(note)
             self.restart_hint.setText(note)
@@ -858,19 +901,28 @@ class SettingsView(QWidget):
         label = {"env": "环境变量", "pointer": "指针文件", "default": "默认位置"}[source]
         self.path_note.setText(f"当前配置文件（{label}）：{config_mod.config_path()}")
 
-    def _apply_status(self) -> None:
+    @staticmethod
+    def _level_color(level: str) -> str:
         colors = {
             "ok": theme.OK_INK,
             "warn": theme.AMBER,
             "error": theme.ERROR_INK,
             "": theme.MUTED_INK,
         }
-        self.status.setStyleSheet(f"color: {colors.get(self._status_level, theme.MUTED_INK)};")
+        return colors.get(level, theme.MUTED_INK)
+
+    def _apply_status(self) -> None:
+        self.status.setStyleSheet(f"color: {self._level_color(self._status_level)};")
 
     def _set_status(self, text: str, level: str) -> None:
         self._status_level = level
         self._apply_status()
         self.status.setText(text)
+
+    def _set_ai_status(self, text: str, level: str = "") -> None:
+        self._ai_level = level
+        self.ai_status.setStyleSheet(f"color: {self._level_color(level)};")
+        self.ai_status.setText(text)
 
     def _sync_history_limit_enabled(self, checked: bool) -> None:
         """不保存历史时，「最大保存数量」输入框置灰（数值仍保留，重新勾选即可恢复）。"""
@@ -882,7 +934,7 @@ class SettingsView(QWidget):
     def _apply_preset(self, base_url: str, model: str) -> None:
         self.base_edit.setText(base_url)
         self.model_edit.setText(model)
-        self._set_status("已填入预设，别忘了保存。", "warn")
+        self._set_ai_status("已填入预设，填写 API Key 后可点「测试AI连接」验证。", "")
 
     # ------------------------------------------------------------------ 界面大小
 
@@ -1009,6 +1061,26 @@ class SettingsView(QWidget):
         if chosen:
             self.cfg_edit.setText(Path(chosen).as_posix())
 
+    def _sync_cfg_apply_btn(self) -> None:
+        """只有配置文件路径确实改了且可编辑时，「迁移…」按钮才可用。"""
+        target = self.cfg_edit.text().strip()
+        current = str(config_mod.config_path())
+        changed = bool(target) and target != current
+        self.cfg_apply_btn.setEnabled(changed and not self.cfg_edit.isReadOnly())
+
+    def _apply_config_path(self) -> bool:
+        """把配置文件迁移到输入框里的位置（确认后生效，需重启软件）。"""
+        target_raw = self.cfg_edit.text().strip()
+        target, problem = config_mod.normalize_target(target_raw)
+        if problem:
+            self._set_status(problem, "error")
+            return False
+        if target == config_mod.config_path():
+            self._set_status("配置文件位置没有变化。", "warn")
+            self._sync_cfg_apply_btn()
+            return False
+        return self._save(auto=False)
+
     def _open_log_dir(self) -> None:
         directory = Path(self.log_edit.text().strip() or logfile.log_dir())
         self._open_in_explorer(directory)
@@ -1108,6 +1180,7 @@ class SettingsView(QWidget):
         """白天 / 黑夜切换后：重刷状态文字颜色。"""
         self._apply_status()
         self._apply_bt_status()
+        self.ai_status.setStyleSheet(f"color: {self._level_color(self._ai_level)};")
 
     def _on_engine_changed(self, _index: int) -> None:
         engine = btclient.normalize_engine(self.engine_combo.currentData())
@@ -1120,15 +1193,16 @@ class SettingsView(QWidget):
 
     # ------------------------------------------------------------------ 动作
 
-    def _collect(self) -> llm.LlmConfig | None:
+    def _collect(self, *, report=None) -> llm.LlmConfig | None:
+        report = report or self._set_status
         base_url = self.base_edit.text().strip()
         model = self.model_edit.text().strip()
         key = self.key_edit.text().strip()
         if not base_url.startswith(("http://", "https://")):
-            self._set_status("接口地址要以 http:// 或 https:// 开头。", "error")
+            report("接口地址要以 http:// 或 https:// 开头。", "error")
             return None
         if not model:
-            self._set_status("模型名称不能为空。", "error")
+            report("模型名称不能为空。", "error")
             return None
         return llm.LlmConfig(
             base_url=base_url,
@@ -1308,22 +1382,24 @@ class SettingsView(QWidget):
 
         if auto:
             if skip_relocate:
+                # 自动保存不擅自迁移配置文件：输入框保留刚填的新路径，等回设置页点「迁移…」
                 self._set_status(
-                    "其余设置已自动保存；配置文件位置改动未自动保存，请回到设置页手动确认。",
+                    "其余设置已自动保存；配置文件位置需回到设置页点「迁移…」确认。",
                     "warn",
                 )
                 self.console.write("设置已自动保存（离开设置页）", "ok")
                 self.console.write(
-                    "配置文件位置改动未自动保存，请回到设置页手动保存。", "warn"
+                    "配置文件位置改动需回到设置页点「迁移…」确认。", "warn"
                 )
             else:
                 self._set_status("已自动保存。", "ok")
                 self.console.write("设置已自动保存（离开设置页）", "ok")
             return True
 
-        tip = "现在可以回「字幕文件批量重命名」点 AI 匹配了。" if not moving else "重启后所有环节都从新配置读取。"
-        self._set_status(f"已保存。{tip}", "ok")
-        if not moving:
+        if moving:
+            self._set_status("配置文件位置已迁移，重启后生效。", "ok")
+        else:
+            self._set_status("已保存。现在可以回「字幕文件批量重命名」点 AI 匹配了。", "ok")
             self.console.write(
                 f"设置已保存：在线 AI 服务，日志目录 {logfile.log_dir()}",
                 "ok",
@@ -1343,16 +1419,15 @@ class SettingsView(QWidget):
         self.watch_changed.emit()
 
     def test(self) -> None:
-        cfg = self._collect()
+        cfg = self._collect(report=self._set_ai_status)
         if cfg is None:
             return
         if not cfg.api_key:
-            self._set_status("还没有填 API Key。", "error")
+            self._set_ai_status("还没有填 API Key。", "error")
             return
 
         self.test_btn.setEnabled(False)
-        self.save_btn.setEnabled(False)
-        self._set_status(f"正在连接 {cfg.endpoint} …", "")
+        self._set_ai_status(f"正在连接 {cfg.endpoint} …", "")
 
         task = Task(lambda: llm.test_connection(cfg))
         task.finished.connect(self._on_test_ok)
@@ -1368,12 +1443,10 @@ class SettingsView(QWidget):
 
     def _on_test_ok(self, detail: str) -> None:
         self.test_btn.setEnabled(True)
-        self.save_btn.setEnabled(True)
-        self._set_status(detail, "ok")
+        self._set_ai_status(detail, "ok")
         self.console.write(f"AI 连接测试通过：{detail}", "ok")
 
     def _on_test_fail(self, message: str) -> None:
         self.test_btn.setEnabled(True)
-        self.save_btn.setEnabled(True)
-        self._set_status(f"连接失败：{message}", "error")
+        self._set_ai_status(f"连接失败：{message}", "error")
         self.console.write(f"AI 连接测试失败：{message}", "error")

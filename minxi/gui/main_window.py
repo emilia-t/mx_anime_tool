@@ -33,13 +33,14 @@ from PySide6.QtWidgets import (
 
 from .. import __version__, app
 from ..cli.main import run as run_command
+from ..core import bookmarks as bookmarks_mod
 from ..core import config as config_mod
 from ..core import library as library_mod
 from ..core import watch as watch_mod
 from . import theme
 from .ainame_view import AiRenameView
 from .anime_view import AnimeView
-from .cleanup_view import CleanupView
+from .bookmark_view import BookmarkView
 from .console import ConsoleWidget
 from .library_cards import WarehouseView, display_title
 from .library_detail import WorkDetailPanel
@@ -60,10 +61,10 @@ TOOL_CRUMBS: dict[str, tuple[str, str]] = {
     "split": ("03", "多语言字幕批量拆分"),
     "subcheck": ("04", "MKV剧集字幕检查"),
     "subextract": ("05", "MKV内嵌字幕提取"),
-    "cleanup": ("06", "文件批量删除"),
-    "anime": ("07", "动漫番剧搜索下载"),
-    "library": ("08", "动漫管理"),
-    "warehouse": ("09", "动漫仓库"),
+    "anime": ("06", "动漫番剧搜索下载"),
+    "library": ("07", "动漫管理"),
+    "warehouse": ("08", "动漫仓库"),
+    "bookmarks": ("09", "书签管理"),
     "settings": ("", "设置"),
 }
 
@@ -91,6 +92,8 @@ class MainWindow(QMainWindow):
                 getattr(self.cfg, "player_history_limit", watch_mod.HISTORY_LIMIT)
             ),
         )
+        # 视频书签与标签（配置里的默认标签颜色覆盖随配置走，书签 / 自定义标签落盘到 bookmarks.json）
+        self.bookmarks = bookmarks_mod.BookmarkStore(cfg=self.cfg)
         # 每 6 秒自动保存所有正在播放的视频进度（暂停 / 关闭视频 / 退出时另立即保存）
         self._watch_timer = QTimer(self)
         self._watch_timer.setSingleShot(False)
@@ -119,7 +122,6 @@ class MainWindow(QMainWindow):
         self.split_view = SplitView(self.console, self.cfg, self)
         self.subcheck_view = SubcheckView(self.console, self.cfg, self)
         self.subextract_view = SubextractView(self.console, self.cfg, self)
-        self.cleanup_view = CleanupView(self.console, self.cfg, self)
         self.anime_view = AnimeView(self.console, self.cfg, self)
         self.anime_view.settings_requested.connect(self._open_settings)
         self.library_view = LibraryView(self.console, self.cfg, self, watch=self.watch)
@@ -128,6 +130,15 @@ class MainWindow(QMainWindow):
         self.warehouse_view = WarehouseView(self.console, self.cfg, self, watch=self.watch)
         self.warehouse_view.open_in_library.connect(self._open_library_work)
         self.warehouse_view.history_activated.connect(self._resume_history_entry)
+        self.bookmark_view = BookmarkView(
+            self.console,
+            self.cfg,
+            self,
+            bookmarks=self.bookmarks,
+            catalog_provider=self._bookmark_video_catalog,
+        )
+        self.bookmark_view.play_requested.connect(self._play_bookmark)
+        self.bookmark_view.bookmarks_changed.connect(self._on_bookmarks_changed)
         self.settings_view = SettingsView(
             self.cfg,
             self.console,
@@ -153,10 +164,10 @@ class MainWindow(QMainWindow):
             self.split_view,
             self.subcheck_view,
             self.subextract_view,
-            self.cleanup_view,
             self.anime_view,
             self.library_view,
             self.warehouse_view,
+            self.bookmark_view,
             self.settings_view,
         )
         self._tool_pages: dict[str, QWidget] = {
@@ -165,10 +176,10 @@ class MainWindow(QMainWindow):
             "split": self.split_view,
             "subcheck": self.subcheck_view,
             "subextract": self.subextract_view,
-            "cleanup": self.cleanup_view,
             "anime": self.anime_view,
             "library": self.library_view,
             "warehouse": self.warehouse_view,
+            "bookmarks": self.bookmark_view,
             "settings": self.settings_view,
         }
         self._last_tool_key = "rename"
@@ -458,6 +469,8 @@ class MainWindow(QMainWindow):
             self.library_view.refresh_settings()
         elif key == "warehouse":
             self.warehouse_view.refresh_settings()
+        elif key == "bookmarks":
+            self.bookmark_view.reload_from_store()
         elif key == "settings":
             self.settings_view.reload()
         self._last_tool_key = key
@@ -620,10 +633,18 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 播放标签页
 
-    def _open_playback_tab(self, work: dict, target: Path) -> None:
-        """从仓库点播放：新建独立 PlayerView 并在顶栏添加标签。"""
+    def _open_playback_tab(
+        self,
+        work: dict,
+        target: Path,
+        *,
+        start_ms: int | None = None,
+        meta: dict | None = None,
+    ) -> None:
+        """从仓库 / 书签管理点播放：新建独立 PlayerView 并在顶栏添加标签。"""
         if self._fullscreen_player_id:
             self._exit_player_fullscreen()
+        play_meta = dict(meta) if meta is not None else self._bookmark_meta_for(work, target)
         work_title = display_title(work) or target.stem
         episodes = library_mod.work_episodes(work)
         for item in episodes:
@@ -652,7 +673,7 @@ class MainWindow(QMainWindow):
 
         self._player_seq += 1
         player_id = f"player-{self._player_seq}"
-        view = PlayerView(self.console, self.cfg, self)
+        view = PlayerView(self.console, self.cfg, self, bookmarks=self.bookmarks)
         self._players[player_id] = view
         self.stack.addWidget(view)
         view.playback_state_changed.connect(
@@ -670,6 +691,7 @@ class MainWindow(QMainWindow):
                 pid, path, label
             )
         )
+        view.bookmarks_changed.connect(self._on_bookmarks_changed)
 
         start_item = next(
             (
@@ -693,9 +715,175 @@ class MainWindow(QMainWindow):
         )
         self._activate_player(player_id)
         if not view.open_playlist(
-            work_title, episodes, target, work_id=str(work.get("id") or "")
+            work_title,
+            episodes,
+            target,
+            work_id=str(work.get("id") or ""),
+            meta=play_meta,
+            start_ms=start_ms,
         ):
             self.console.write("播放失败：无法打开视频。", "error")
+
+    # ------------------------------------------------------------------ 书签
+
+    def _bookmark_meta_for(self, work: dict | None, target: Path | None) -> dict:
+        """从作品索引计算书签分组元信息（动漫 → 季 → 集）。"""
+        work = work if isinstance(work, dict) else {}
+        ai = work.get("ai") if isinstance(work.get("ai"), dict) else {}
+        series_title = str(work.get("series_title") or "").strip()
+        title = str(work.get("title") or "").strip()
+        folder = str(work.get("folder") or "").strip()
+        if series_title:
+            anime = series_title
+        else:
+            anime = (
+                str(ai.get("title_zh") or "").strip()
+                or title
+                or folder
+                or (target.parent.name if target is not None else "")
+                or (target.stem if target is not None else "")
+            )
+        season_label = str(work.get("season_label") or "").strip()
+        category = str(work.get("category") or "").strip()
+        try:
+            season_index = int(work.get("season_index") or 0)
+        except (TypeError, ValueError):
+            season_index = 0
+        if season_label:
+            season = season_label
+        elif category == "movie":
+            season = "剧场版"
+        else:
+            season = "第1季"
+        if season_index <= 0:
+            try:
+                season_number = int(work.get("season") or 0)
+            except (TypeError, ValueError):
+                season_number = 0
+            season_index = season_number if season_number > 0 else 1
+        episode = ""
+        if target is not None and work:
+            for item in library_mod.work_episodes(work):
+                try:
+                    if os.path.normcase(str(item.get("path") or "")) == os.path.normcase(
+                        str(target)
+                    ):
+                        episode = str(item.get("label") or "").strip()
+                        break
+                except OSError:
+                    continue
+        return {
+            "anime": anime or "未分类动漫",
+            "season": season,
+            "season_index": season_index,
+            "episode": episode or (target.name if target is not None else ""),
+            "work_id": str(work.get("id") or ""),
+        }
+
+    def _bookmark_video_catalog(self) -> list[dict]:
+        """书签管理页「编辑书签」可选的视频目录（来自当前动漫索引）。"""
+        lib = self.warehouse_view.library()
+        if not isinstance(lib, dict):
+            lib = library_mod.load_index(self.cfg.library_index_path)
+        entries: list[dict] = []
+        if not isinstance(lib, dict):
+            return entries
+        for work in lib.get("works") or []:
+            if not isinstance(work, dict):
+                continue
+            for episode in library_mod.work_episodes(work):
+                path = str(episode.get("path") or "")
+                if not path:
+                    continue
+                meta = self._bookmark_meta_for(work, Path(path))
+                entries.append(
+                    {
+                        "path": path,
+                        "anime": meta["anime"],
+                        "season": meta["season"],
+                        "season_index": meta["season_index"],
+                        "episode": str(episode.get("label") or meta["episode"]),
+                        "work_id": meta["work_id"],
+                        "name": str(episode.get("name") or ""),
+                    }
+                )
+        return entries
+
+    def _find_work_for_video(self, path: Path, work_id: str = "") -> dict | None:
+        lib = self.warehouse_view.library()
+        if not isinstance(lib, dict):
+            lib = library_mod.load_index(self.cfg.library_index_path)
+        if not isinstance(lib, dict):
+            return None
+        works = [item for item in lib.get("works") or [] if isinstance(item, dict)]
+        if work_id:
+            for work in works:
+                if str(work.get("id") or "") == str(work_id):
+                    return work
+        key = os.path.normcase(str(path))
+        for work in works:
+            for candidate in library_mod.work_video_paths(work, existing_only=False):
+                if os.path.normcase(str(candidate)) == key:
+                    return work
+        return None
+
+    def _play_bookmark(self, bookmark: dict) -> None:
+        """书签管理页「一键跳转」：打开对应视频的播放标签并跳到书签时间点。"""
+        if not isinstance(bookmark, dict):
+            return
+        path_text = str(bookmark.get("video_path") or "").strip()
+        if not path_text:
+            self.console.write("跳转失败：这条书签没有记录视频路径。", "warn")
+            return
+        target = Path(path_text)
+        try:
+            exists = target.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            self.console.write(
+                f"跳转失败：视频文件不存在：{target}；如果文件刚被移动、改名或删除，"
+                "请到「动漫管理」重新构建索引（构建本地 / AI）。",
+                "warn",
+            )
+            return
+        try:
+            position = max(0, int(bookmark.get("position_ms") or 0))
+        except (TypeError, ValueError):
+            position = 0
+        work = self._find_work_for_video(target, str(bookmark.get("work_id") or ""))
+        if work is not None:
+            self._open_playback_tab(work, target, start_ms=position)
+            return
+        fallback_meta = {
+            "anime": str(bookmark.get("anime") or "").strip()
+            or target.parent.name
+            or target.stem,
+            "season": str(bookmark.get("season") or "").strip() or "正片",
+            "season_index": int(bookmark.get("season_index") or 0),
+            "episode": str(bookmark.get("episode") or "").strip() or target.name,
+            "work_id": str(bookmark.get("work_id") or "").strip(),
+        }
+        work = {
+            "id": fallback_meta["work_id"],
+            "title": str(bookmark.get("anime") or "").strip() or target.stem,
+            "path": str(target.parent),
+            "resources": [],
+        }
+        self._open_playback_tab(
+            work, target, start_ms=position, meta=fallback_meta
+        )
+
+    def _on_bookmarks_changed(self) -> None:
+        """任意入口（播放器 / 书签管理）改动书签后：刷新管理页与全部播放页的进度条刻度。"""
+        view = getattr(self, "bookmark_view", None)
+        if view is not None:
+            view.reload_from_store()
+        for player in list(getattr(self, "_players", {}).values()):
+            try:
+                player.refresh_bookmarks()
+            except Exception:  # noqa: BLE001 - 刷新刻度失败不影响播放
+                pass
 
     def _activate_player(self, player_id: str) -> None:
         view = self._players.get(player_id)

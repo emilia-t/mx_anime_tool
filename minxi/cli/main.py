@@ -19,8 +19,9 @@ from .. import __version__
 from ..core import config as config_mod
 from ..core import airename
 from ..core import bt, btclient, btsearch, torrent as torrent_mod
-from ..core import cleanup
+from ..core import bookmarks as bookmarks_mod
 from ..core import library as library_mod
+from ..core import watch as watch_mod
 from ..core import execute, fs, journal as journal_mod, lang, llm, logfile, pipeline, split
 from ..core import subcheck
 from ..core import subextract
@@ -243,33 +244,6 @@ def build_parser() -> argparse.ArgumentParser:
     extract_sub.add_argument("path", nargs="?", default=".", help="要扫描的目录，默认当前目录")
     extract_sub.add_argument("--json", action="store_true", help="输出 JSON")
 
-    # ---------------------------------------------------------- 文件批量删除
-
-    cleanup = sub.add_parser("cleanup", help="文件批量删除：按类型统计后删除或丢回收站")
-    cclean = cleanup.add_subparsers(dest="verb", metavar="<动作>")
-
-    scan_clean = cclean.add_parser("scan", help="扫描目录，按文件类型统计数量与体积")
-    scan_clean.add_argument("path", nargs="?", default=".", help="目标目录，默认当前目录")
-    scan_clean.add_argument("-r", "--recursive", action="store_true", help="递归子目录")
-    scan_clean.add_argument("--json", action="store_true", help="输出 JSON")
-
-    del_clean = cclean.add_parser("delete", help="删除指定类型的文件（默认只预演）")
-    del_clean.add_argument("path", nargs="?", default=".", help="目标目录")
-    del_clean.add_argument("-r", "--recursive", action="store_true", help="递归子目录")
-    del_clean.add_argument(
-        "--ext", default="",
-        help="要删的扩展名，逗号分隔，例如 mkv,srt；none 表示无扩展名的文件。必须显式给",
-    )
-    del_clean.add_argument(
-        "--all", dest="all_types", action="store_true",
-        help="删除目录下全部文件（不给 --ext 时用；危险，必须同时给 --yes）",
-    )
-    del_clean.add_argument(
-        "--trash", action="store_true", help="丢进回收站而不是永久删除（Windows）",
-    )
-    del_clean.add_argument("--yes", action="store_true", help="确认删除（不给则只预演）")
-    del_clean.add_argument("--json", action="store_true", help="输出 JSON")
-
     # ---------------------------------------------------------- 动漫番剧搜索下载
 
     anime = sub.add_parser("anime", help="动漫番剧搜索下载：多站搜索 BT 种子并用内置下载器 / 比特彗星下载")
@@ -349,6 +323,135 @@ def build_parser() -> argparse.ArgumentParser:
     search_lib.add_argument("query", nargs="+", help="搜索关键词（作品名 / 原名 / 文件名 / 字幕组等）")
     search_lib.add_argument("--category", choices=("all", "tv", "movie"), default="all", help="限定类别，默认全部")
     search_lib.add_argument("--json", action="store_true", help="输出 JSON")
+
+    # ---------------------------------------------------------- 动漫仓库
+
+    wh = sub.add_parser("warehouse", help="动漫仓库：以情报卡浏览已构建索引里的作品")
+    wsub = wh.add_subparsers(dest="verb", metavar="<动作>")
+
+    wlist = wsub.add_parser("list", help="列出仓库作品（可按类别筛选 / 关键词搜索）")
+    wlist.add_argument("--category", choices=("all", "tv", "movie"), default="all", help="限定类别，默认全部")
+    wlist.add_argument("--query", "-q", default="", help="关键词（作品名 / 原名 / 文件名 / 字幕组）")
+    wlist.add_argument("--limit", type=int, default=0, help="最多列出 N 部作品（0 为全部）")
+    wlist.add_argument("--json", action="store_true", help="输出 JSON")
+
+    wshow = wsub.add_parser("show", help="查看某部作品的情报卡详情（标题 / 数据 / 元数据 / 封面）")
+    wshow.add_argument("work", help="作品标题或作品 id")
+    wshow.add_argument("--json", action="store_true", help="输出 JSON")
+
+    whist = wsub.add_parser("history", help="查看观看历史（仓库顶部历史条）")
+    whist.add_argument("--limit", type=int, default=20, help="最多列出 N 条，默认 20（0 为全部）")
+    whist.add_argument("--json", action="store_true", help="输出 JSON")
+
+    # ---------------------------------------------------------- 书签管理
+
+    bmp = sub.add_parser("bookmarks", help="书签管理：列表 / 搜索 / 编辑 / 删除 / 跳转与分组、标签、标签分组管理")
+    bsub = bmp.add_subparsers(dest="verb", metavar="<动作>")
+
+    def _bm_filter_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--tag", default="", help="按标签筛选")
+        p.add_argument("--group", default="", help="按书签分组筛选（填「未分组」只看未分组）")
+        p.add_argument("--view", choices=("anime", "group"), default="anime",
+                       help="anime 按动漫 → 季；group 按书签分组")
+        p.add_argument("--limit", type=int, default=0, help="最多显示 N 条（0 为全部）")
+        p.add_argument("--json", action="store_true", help="输出 JSON")
+
+    def _bm_write_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--yes", action="store_true", help="确认写入（不给只预演）")
+        p.add_argument("--json", action="store_true", help="输出 JSON")
+
+    bm_list = bsub.add_parser("list", help="列出书签（按动漫 → 季或按书签分组）")
+    bm_list.add_argument("--query", "-q", default="", help="关键词（动漫 / 季 / 集数 / 标签 / 分组 / 备注 / 时间点）")
+    _bm_filter_args(bm_list)
+
+    bm_search = bsub.add_parser("search", help="按关键词搜索书签（等价 list --query）")
+    bm_search.add_argument("query", nargs="+", help="搜索关键词")
+    _bm_filter_args(bm_search)
+
+    bm_show = bsub.add_parser("show", help="查看单条书签详情")
+    bm_show.add_argument("id", type=int, help="书签 id")
+    bm_show.add_argument("--json", action="store_true", help="输出 JSON")
+
+    bm_edit = bsub.add_parser("edit", help="编辑书签（标签 / 主标签 / 分组 / 备注 / 集数 / 时间点）")
+    bm_edit.add_argument("id", type=int, help="书签 id")
+    bm_edit.add_argument("--tags", default=None, help="新的标签列表，用逗号分隔（如「高燃战斗,名场面」）；第一个为主标签")
+    bm_edit.add_argument("--primary-tag", dest="primary_tag", default=None, help="指定主标签（必须在最终标签中）")
+    bm_edit.add_argument("--group", default=None, help="所属书签分组；填「未分组」或空串清空分组")
+    bm_edit.add_argument("--note", default=None, help="说明备注；填空串清空")
+    bm_edit.add_argument("--clear-note", action="store_true", help="清空说明备注")
+    bm_edit.add_argument("--episode", default=None, help="集数文本（如「第01话」）")
+    bm_edit.add_argument("--season", default=None, help="季文本（如「第1季」）")
+    bm_edit.add_argument("--anime", default=None, help="动漫名称")
+    bm_edit.add_argument("--time", default=None, help="时间点，MM:SS / HH:MM:SS / 秒数")
+    _bm_write_args(bm_edit)
+
+    bm_del = bsub.add_parser("delete", help="删除书签")
+    bm_del.add_argument("id", type=int, help="书签 id")
+    _bm_write_args(bm_del)
+
+    bm_jump = bsub.add_parser("jump", help="输出某条书签的跳转目标（视频路径 + 时间点，不启动播放器）")
+    bm_jump.add_argument("id", type=int, help="书签 id")
+    bm_jump.add_argument("--json", action="store_true", help="输出 JSON")
+
+    # -- 书签分组
+
+    bm_groups = bsub.add_parser("groups", help="书签分组管理（列表 / 新建 / 重命名 / 删除）")
+    bm_gsub = bm_groups.add_subparsers(dest="groups_action", metavar="<动作>")
+    bm_glist = bm_gsub.add_parser("list", help="列出书签分组")
+    bm_glist.add_argument("--json", action="store_true", help="输出 JSON")
+    bm_gcreate = bm_gsub.add_parser("create", help="新建书签分组")
+    bm_gcreate.add_argument("name", help="分组名称")
+    _bm_write_args(bm_gcreate)
+    bm_grename = bm_gsub.add_parser("rename", help="重命名书签分组")
+    bm_grename.add_argument("old", help="原分组名称")
+    bm_grename.add_argument("new", help="新分组名称")
+    _bm_write_args(bm_grename)
+    bm_gdelete = bm_gsub.add_parser("delete", help="删除书签分组（组内书签回到未分组）")
+    bm_gdelete.add_argument("name", help="分组名称")
+    _bm_write_args(bm_gdelete)
+
+    # -- 标签
+
+    bm_tags = bsub.add_parser("tags", help="标签管理（列表 / 新建 / 改色 / 改组 / 删除 / 恢复默认色）")
+    bm_tsub = bm_tags.add_subparsers(dest="tags_action", metavar="<动作>")
+    bm_tlist = bm_tsub.add_parser("list", help="列出全部标签（内置 + 自定义）")
+    bm_tlist.add_argument("--json", action="store_true", help="输出 JSON")
+    bm_tcreate = bm_tsub.add_parser("create", help="新建自定义标签")
+    bm_tcreate.add_argument("name", help="标签名称（全局唯一）")
+    bm_tcreate.add_argument("--color", required=True, help="颜色，如 #FF6B35")
+    bm_tcreate.add_argument("--group", default="", help="标签分组（内置 / 自建 / 自定义）")
+    _bm_write_args(bm_tcreate)
+    bm_trecolor = bm_tsub.add_parser("recolor", help="修改标签颜色（内置标签写入配置覆盖）")
+    bm_trecolor.add_argument("name", help="标签名称")
+    bm_trecolor.add_argument("color", help="新颜色，如 #FF6B35")
+    _bm_write_args(bm_trecolor)
+    bm_tmove = bm_tsub.add_parser("move", help="把自定义标签移到指定标签分组")
+    bm_tmove.add_argument("name", help="自定义标签名称")
+    bm_tmove.add_argument("group", help="目标标签分组")
+    _bm_write_args(bm_tmove)
+    bm_tdelete = bm_tsub.add_parser("delete", help="删除自定义标签（未被书签使用）")
+    bm_tdelete.add_argument("name", help="自定义标签名称")
+    _bm_write_args(bm_tdelete)
+    bm_treset = bm_tsub.add_parser("reset-colors", help="恢复默认标签颜色（可指定单个标签）")
+    bm_treset.add_argument("name", nargs="?", default="", help="只恢复这个内置标签；省略则恢复全部")
+    _bm_write_args(bm_treset)
+
+    # -- 标签分组
+
+    bm_tgroups = bsub.add_parser("tag-groups", help="标签分组管理（列表 / 新建 / 重命名 / 删除）")
+    bm_tgsub = bm_tgroups.add_subparsers(dest="tag_groups_action", metavar="<动作>")
+    bm_tglist = bm_tgsub.add_parser("list", help="列出标签分组")
+    bm_tglist.add_argument("--json", action="store_true", help="输出 JSON")
+    bm_tgcreate = bm_tgsub.add_parser("create", help="新建标签分组")
+    bm_tgcreate.add_argument("name", help="分组名称")
+    _bm_write_args(bm_tgcreate)
+    bm_tgrename = bm_tgsub.add_parser("rename", help="重命名标签分组")
+    bm_tgrename.add_argument("old", help="原分组名称")
+    bm_tgrename.add_argument("new", help="新分组名称")
+    _bm_write_args(bm_tgrename)
+    bm_tgdelete = bm_tgsub.add_parser("delete", help="删除标签分组（组内标签回到「自定义」）")
+    bm_tgdelete.add_argument("name", help="分组名称")
+    _bm_write_args(bm_tgdelete)
 
     return parser
 
@@ -1280,19 +1383,6 @@ def _cmd_ainame(args: argparse.Namespace, out: OutFn, *, apply: bool) -> int:
     return EXIT_FAILED
 
 
-def _cleanup_scan_json(scan: cleanup.CleanScan) -> dict:
-    return {
-        "root": str(scan.root),
-        "count": scan.total,
-        "size": scan.total_size,
-        "types": [
-            {"ext": stat.ext, "label": stat.label, "count": stat.count, "size": stat.size}
-            for stat in scan.types
-        ],
-        "skipped": [{"path": str(p), "reason": r} for p, r in scan.skipped],
-    }
-
-
 def _cmd_subextract(args: argparse.Namespace, out: OutFn) -> int:
     """递归提取目录下 .mkv 的全部内嵌字幕；输出逐条成功 / 跳过 / 失败与汇总日志。"""
     report = subextract.extract_dir(args.path)
@@ -1304,125 +1394,6 @@ def _cmd_subextract(args: argparse.Namespace, out: OutFn) -> int:
     if not report.ok or report.failed or not report.files:
         return EXIT_FAILED
     return EXIT_OK
-
-
-def _cmd_cleanup_scan(args: argparse.Namespace, out: OutFn) -> int:
-    scan = cleanup.scan(args.path, recursive=args.recursive)
-    if not scan.root.is_dir():
-        out(f"目录不存在：{scan.root}", "error")
-        return EXIT_FAILED
-
-    if args.json:
-        output.emit_json(_cleanup_scan_json(scan), out)
-        return EXIT_OK
-
-    out(f"目录    {scan.root}", "info")
-    out(f"子目录  {'包含' if args.recursive else '只看这一层'}", "info")
-    out("", "info")
-    out(scan.summary(), "ok" if scan.total else "warn")
-    if scan.types:
-        out("", "info")
-        rows = [
-            (stat.label, str(stat.count), cleanup.format_size(stat.size))
-            for stat in scan.types
-        ]
-        output.table(("类型", "数量", "体积"), rows, out)
-    if scan.skipped:
-        out("", "info")
-        out(f"跳过 {len(scan.skipped)} 个（无权限 / 符号链接等）", "warn")
-    return EXIT_OK
-
-
-def _cmd_cleanup_delete(args: argparse.Namespace, out: OutFn) -> int:
-    folder = Path(args.path).expanduser()
-    problem = cleanup.root_problem(folder)
-    if problem:
-        out(f"{problem}：{folder}", "error")
-        return EXIT_FAILED
-
-    if args.ext and args.all_types:
-        out("--ext 和 --all 只能选一个。", "error")
-        return EXIT_USAGE
-    exts = cleanup.split_exts(args.ext)
-    if not exts and not args.all_types:
-        out("必须用 --ext 指定要删的类型；确实要删全部就显式给 --all。", "error")
-        out("先跑 minxi cleanup scan <目录> 看看有哪些类型。", "info")
-        return EXIT_USAGE
-
-    scan = cleanup.scan(folder, recursive=args.recursive)
-    targets = (
-        list(scan.files)
-        if args.all_types
-        else [item for item in scan.files if item.ext in exts]
-    )
-    known = {stat.ext for stat in scan.types}
-    absent = [cleanup.ext_label(ext) for ext in exts if ext not in known]
-
-    mode = "移到回收站" if args.trash else "永久删除"
-    if not targets:
-        out(f"这个目录里没有可删的文件（要删：{' 全部类型' if args.all_types else ' '.join(cleanup.ext_label(e) for e in exts)}）", "warn")
-        if scan.types:
-            out("现有类型：" + " ".join(stat.label for stat in scan.types), "info")
-        return EXIT_OK
-
-    total_size = sum(item.size for item in targets)
-    if args.json and not args.yes:
-        output.emit_json(
-            {
-                "root": str(scan.root),
-                "mode": mode,
-                "dry_run": True,
-                "count": len(targets),
-                "size": total_size,
-                "files": [str(item.path) for item in targets],
-                "missing_types": absent,
-            },
-            out,
-        )
-        return EXIT_OK
-
-    out(f"目录    {scan.root}", "info")
-    out(f"动作    {mode}（{len(targets)} 个文件，{cleanup.format_size(total_size)}）", "info")
-    if absent:
-        out(f"没有这些类型：{' '.join(absent)}", "warn")
-    out("", "info")
-    rows = [
-        (str(index + 1).rjust(3), item.path.name, cleanup.format_size(item.size))
-        for index, item in enumerate(targets[:20])
-    ]
-    output.table(("序号", "文件名", "体积"), rows, out)
-    if len(targets) > 20:
-        out(f"…… 其余 {len(targets) - 20} 个略", "info")
-
-    if not args.yes:
-        out("", "info")
-        out(f"这是预演，没有动任何文件。确认后加 --yes 才会{mode}。", "warn")
-        return EXIT_OK
-
-    result = cleanup.delete_files(
-        [item.path for item in targets], to_trash=args.trash
-    )
-    if args.json:
-        output.emit_json(
-            {
-                "root": str(scan.root),
-                "mode": result.mode,
-                "dry_run": False,
-                "done": [str(p) for p in result.done],
-                "failed": [{"path": str(p), "reason": r} for p, r in result.failed],
-                "freed": result.freed,
-            },
-            out,
-        )
-        return EXIT_OK if not result.failed else EXIT_FAILED
-
-    out("", "info")
-    out(result.summary(), "ok" if not result.failed else "warn")
-    for path, reason in result.failed[:10]:
-        out(f"  失败 {path}：{reason}", "error")
-    if len(result.failed) > 10:
-        out(f"  ... 其余 {len(result.failed) - 10} 个", "error")
-    return EXIT_OK if not result.failed else EXIT_FAILED
 
 
 def lang_name(code: str) -> str:
@@ -2126,6 +2097,1152 @@ def _cmd_library_search(args: argparse.Namespace, out: OutFn) -> int:
     return EXIT_OK
 
 
+# ------------------------------------------------------------------ 动漫仓库
+
+
+def _warehouse_title(work: dict) -> str:
+    """情报卡主标题：优先 AI 中文标题，再退回作品标题 / 文件夹名，并补上季标。"""
+    ai = work.get("ai") if isinstance(work.get("ai"), dict) else {}
+    title = str(ai.get("title_zh") or "").strip()
+    title = title or str(work.get("title") or work.get("folder") or "").strip() or "（未命名）"
+    label = str(work.get("season_label") or "").strip()
+    if label and label.casefold() not in title.casefold():
+        title = f"{title} {label}"
+    return title
+
+
+def _warehouse_orig(work: dict) -> str:
+    ai = work.get("ai") if isinstance(work.get("ai"), dict) else {}
+    meta = work.get("metadata") if isinstance(work.get("metadata"), dict) else {}
+    title = _warehouse_title(work)
+    for candidate in (ai.get("title_ja"), meta.get("name"), ai.get("title_romaji"), ai.get("title_en")):
+        text = str(candidate or "").strip()
+        if text and text != title:
+            return text
+    return ""
+
+
+def _warehouse_unit(stats: dict) -> str:
+    episodes = int(stats.get("episode_count") or 0)
+    movies = int(stats.get("movie_count") or 0)
+    videos = int(stats.get("video_count") or 0)
+    if episodes > 0:
+        return f"{episodes} 集"
+    if movies > 0:
+        return f"{movies} 部"
+    return f"{videos} 个视频" if videos else "—"
+
+
+def _warehouse_sub_text(stats: dict) -> str:
+    total = int(stats.get("video_count") or 0)
+    if total <= 0:
+        return "—"
+    have = int(stats.get("subtitle_video_count") or 0)
+    return f"{have}/{total}"
+
+
+def _warehouse_meta_text(work: dict) -> str:
+    meta = work.get("metadata") if isinstance(work.get("metadata"), dict) else {}
+    if not meta.get("id"):
+        return "未匹配"
+    try:
+        score = float(meta.get("score") or 0)
+    except (TypeError, ValueError):
+        score = 0.0
+    return f"已匹配 ★{score:g}" if score > 0 else "已匹配"
+
+
+def _warehouse_cover(work: dict, index_path: Path):
+    meta = work.get("metadata") if isinstance(work.get("metadata"), dict) else {}
+    if not meta.get("id"):
+        return None
+    return library_mod.cover_path(index_path, meta)
+
+
+def _warehouse_payload(work: dict, index_path: Path) -> dict:
+    meta = work.get("metadata") if isinstance(work.get("metadata"), dict) else {}
+    ai = work.get("ai") if isinstance(work.get("ai"), dict) else {}
+    stats = work.get("stats") if isinstance(work.get("stats"), dict) else {}
+    cover = _warehouse_cover(work, index_path)
+    episodes = library_mod.work_episodes(work)
+    return {
+        "id": work.get("id"),
+        "category": work.get("category"),
+        "category_label": work.get("category_label")
+        or library_mod.CATEGORY_LABELS.get(str(work.get("category") or ""), ""),
+        "title": _warehouse_title(work),
+        "orig": _warehouse_orig(work),
+        "folder": str(work.get("path") or ""),
+        "series_title": work.get("series_title") or "",
+        "season_label": work.get("season_label") or "",
+        "season": work.get("season") or "",
+        "season_index": work.get("season_index") or 0,
+        "stats": stats,
+        "metadata": meta,
+        "ai": ai,
+        "matched_metadata": bool(meta.get("id")),
+        "cover": str(cover) if cover is not None else "",
+        "episode_labels": [str(item.get("label") or "") for item in episodes],
+    }
+
+
+def _warehouse_load(out: OutFn) -> tuple[Path | None, dict | None]:
+    cfg = config_mod.Config.load()
+    index_path = library_mod.resolve_index_path(cfg.library_index_path)
+    index = library_mod.load_index(cfg.library_index_path)
+    if not isinstance(index, dict):
+        out(f"索引不存在或无法读取：{index_path}", "error")
+        out("请先运行：minxi library build --mode local --yes", "info")
+        return None, None
+    return index_path, index
+
+
+def _warehouse_counts(index: dict) -> dict[str, int]:
+    works = [work for work in index.get("works", []) if isinstance(work, dict)]
+    counts = {"all": len(works), library_mod.CATEGORY_TV: 0, library_mod.CATEGORY_MOVIE: 0}
+    for work in works:
+        category = work.get("category")
+        if category in counts:
+            counts[category] += 1
+    return counts
+
+
+def _cmd_warehouse_list(args: argparse.Namespace, out: OutFn) -> int:
+    index_path, index = _warehouse_load(out)
+    if index_path is None or index is None:
+        return EXIT_FAILED
+    query = str(getattr(args, "query", "") or "").strip()
+    category = args.category or "all"
+    all_works = [work for work in index.get("works", []) if isinstance(work, dict)]
+    counts = _warehouse_counts(index)
+    matched = sum(
+        1
+        for work in all_works
+        if isinstance(work.get("metadata"), dict) and work["metadata"].get("id")
+    )
+    covers = sum(1 for work in all_works if _warehouse_cover(work, index_path) is not None)
+    works = library_mod.search_works(index, query, category=category)
+    limit = max(0, int(getattr(args, "limit", 0) or 0))
+    listed = works[:limit] if limit else works
+
+    if args.json:
+        output.emit_json(
+            {
+                "query": query,
+                "category": category,
+                "total": counts["all"],
+                "counts": counts,
+                "matched_metadata": matched,
+                "covers": covers,
+                "matched": len(works),
+                "count": len(listed),
+                "works": [_warehouse_payload(work, index_path) for work in listed],
+            },
+            out,
+        )
+        return EXIT_OK
+
+    summary = (
+        f"共 {counts['all']} 部作品 · 番剧 {counts[library_mod.CATEGORY_TV]} · "
+        f"剧场版 {counts[library_mod.CATEGORY_MOVIE]} · "
+        f"已匹配元数据 {matched} / {counts['all']} · 封面缓存 {covers}"
+    )
+    if query:
+        summary = f"匹配 {len(works)} / {counts['all']} · {summary}"
+    out(summary, "info")
+    if not listed:
+        if query:
+            out(f"没有找到匹配「{query}」的作品，换个关键词试试。", "warn")
+        else:
+            out("这个分类下还没有作品。", "warn")
+        return EXIT_OK
+
+    rows = []
+    for work in listed:
+        stats = work.get("stats") if isinstance(work.get("stats"), dict) else {}
+        size = float(stats.get("total_size") or 0)
+        rows.append(
+            (
+                str(work.get("category_label") or ""),
+                _clip(_warehouse_title(work), 36),
+                _clip(_warehouse_orig(work) or "—", 24),
+                _warehouse_unit(stats),
+                _warehouse_sub_text(stats),
+                str(int(stats.get("resource_count") or 0)),
+                str(int(stats.get("accessory_count") or 0)),
+                library_mod.human_size(size) if size > 0 else "—",
+                _warehouse_meta_text(work),
+            )
+        )
+    output.table(
+        ("类别", "标题", "原名", "正片", "字幕", "资源", "附属", "体积", "元数据"),
+        rows,
+        out,
+    )
+    if len(listed) < len(works):
+        out(f"显示 {len(listed)} / {len(works)} 部（--limit {limit}）", "info")
+    return EXIT_OK
+
+
+def _resolve_warehouse_work(index: dict, selector: str) -> tuple[dict | None, list[dict]]:
+    """按 id / 标题 / 文件夹名精确匹配，否则退回 search_works 模糊匹配。"""
+    works = [work for work in index.get("works", []) if isinstance(work, dict)]
+    target = str(selector or "").strip()
+    if not target:
+        return None, []
+    for work in works:
+        if str(work.get("id") or "") == target:
+            return work, [work]
+    norm = target.casefold()
+    exact = [
+        work
+        for work in works
+        if _warehouse_title(work).casefold() == norm
+        or str(work.get("title") or "").strip().casefold() == norm
+        or str(work.get("folder") or "").strip().casefold() == norm
+        or Path(str(work.get("path") or "")).name.casefold() == norm
+    ]
+    if len(exact) == 1:
+        return exact[0], exact
+    if len(exact) > 1:
+        return None, exact
+    matches = library_mod.search_works(index, target)
+    if len(matches) == 1:
+        return matches[0], matches
+    return None, matches
+
+
+def _cmd_warehouse_show(args: argparse.Namespace, out: OutFn) -> int:
+    index_path, index = _warehouse_load(out)
+    if index_path is None or index is None:
+        return EXIT_FAILED
+    work, matches = _resolve_warehouse_work(index, args.work)
+    if work is None:
+        if not matches:
+            out(f"没有找到作品：{args.work}", "error")
+            out("可先用 minxi warehouse list --query 关键词 找作品。", "info")
+            return EXIT_FAILED
+        out(f"匹配到 {len(matches)} 部作品，请用作品 id 或更完整的标题指定：", "warn")
+        rows = [
+            (str(item.get("id") or ""), _warehouse_title(item),
+             str(item.get("category_label") or ""))
+            for item in matches[:20]
+        ]
+        output.table(("作品 id", "标题", "类别"), rows, out)
+        return EXIT_FAILED
+
+    payload = _warehouse_payload(work, index_path)
+    if args.json:
+        output.emit_json(payload, out)
+        return EXIT_OK
+
+    stats = payload["stats"]
+    meta = payload["metadata"]
+    ai = payload["ai"]
+    out(f"《{payload['title']}》 · {payload['category_label']}", "ok")
+    if payload["orig"]:
+        out(f"原名      {payload['orig']}", "info")
+    out(f"作品 id   {payload['id']}", "info")
+    out(f"文件夹    {payload['folder']}", "info")
+    if payload["series_title"]:
+        series = str(payload["series_title"])
+        if payload["season_label"]:
+            series += f" · 当前 {payload['season_label']}"
+        out(f"系列      {series}", "info")
+    size = float(stats.get("total_size") or 0)
+    out(
+        f"数据      正片 {_warehouse_unit(stats)} · 字幕 {_warehouse_sub_text(stats)} · "
+        f"资源 {int(stats.get('resource_count') or 0)} · "
+        f"附属 {int(stats.get('accessory_count') or 0)} · "
+        f"体积 {library_mod.human_size(size) if size > 0 else '—'}",
+        "info",
+    )
+    if payload["matched_metadata"]:
+        bits = [f"Bangumi #{meta.get('id')}"]
+        if meta.get("name_cn"):
+            bits.append(str(meta["name_cn"]))
+        try:
+            score = float(meta.get("score") or 0)
+        except (TypeError, ValueError):
+            score = 0.0
+        if score > 0:
+            bits.append(f"评分 {score:g}")
+        if meta.get("date"):
+            bits.append(str(meta["date"]))
+        out("元数据    " + " · ".join(bits), "info")
+    else:
+        out("元数据    未匹配（可在界面右键「编辑元数据…」手动绑定）", "warn")
+    titles = [
+        str(ai.get(key) or "").strip()
+        for key in ("title_ja", "title_romaji", "title_en")
+        if str(ai.get(key) or "").strip()
+    ]
+    if titles:
+        out("AI 标题   " + " / ".join(titles), "info")
+    unknown = int(stats.get("unknown_count") or 0)
+    if unknown:
+        out(f"未知类型  {unknown} 个未知类型视频，可用「构建（AI）」纠正", "warn")
+    if payload["cover"]:
+        out(f"封面      {payload['cover']}", "info")
+    labels = payload["episode_labels"]
+    if labels:
+        shown = " / ".join(labels[:12])
+        if len(labels) > 12:
+            shown += f" …（共 {len(labels)} 集）"
+        out(f"集数      {shown}", "info")
+    return EXIT_OK
+
+
+def _cmd_warehouse_history(args: argparse.Namespace, out: OutFn) -> int:
+    cfg = config_mod.Config.load()
+    store = watch_mod.WatchStore(
+        save_history=bool(getattr(cfg, "player_save_history", True)),
+        history_limit=watch_mod.normalize_history_limit(
+            getattr(cfg, "player_history_limit", watch_mod.HISTORY_LIMIT)
+        ),
+    )
+    entries = store.history()
+    limit = max(0, int(getattr(args, "limit", 20) or 0))
+    if limit:
+        entries = entries[:limit]
+    payload = [
+        {
+            **entry,
+            "position_text": watch_mod.format_clock(entry.get("position_ms")),
+            "duration_text": watch_mod.format_clock(entry.get("duration_ms")),
+        }
+        for entry in entries
+    ]
+    if args.json:
+        output.emit_json({"count": len(payload), "entries": payload}, out)
+        return EXIT_OK
+    if not payload:
+        out("还没有观看记录。", "info")
+        return EXIT_OK
+    rows = []
+    for entry in payload:
+        duration = int(entry.get("duration_ms") or 0)
+        progress = entry["position_text"]
+        if duration:
+            progress += " / " + entry["duration_text"]
+        played_at = float(entry.get("played_at") or 0.0)
+        when = (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(played_at))
+            if played_at > 0
+            else "—"
+        )
+        rows.append(
+            (
+                _clip(str(entry.get("title") or entry.get("work_id") or "—"), 30),
+                str(entry.get("episode_label") or "正片"),
+                progress,
+                when,
+            )
+        )
+    output.table(("作品", "集数", "进度", "最近观看"), rows, out)
+    out(f"共 {len(payload)} 条观看历史", "info")
+    return EXIT_OK
+
+
+# ------------------------------------------------------------------ 书签管理
+
+
+def _bm_store() -> bookmarks_mod.BookmarkStore:
+    cfg = config_mod.Config.load()
+    return bookmarks_mod.BookmarkStore(cfg=cfg)
+
+
+def _bm_payload(bookmark: dict) -> dict:
+    """书签对外字段：保持 id 为整数，方便命令行 / 脚本引用。"""
+    return {
+        "id": bookmark.get("id"),
+        "anime": bookmark.get("anime") or "",
+        "season": bookmark.get("season") or "",
+        "episode": bookmark.get("episode") or "",
+        "position_ms": int(bookmark.get("position_ms") or 0),
+        "time_text": bookmark.get("time_text")
+        or bookmarks_mod.format_time(bookmark.get("position_ms")),
+        "clock_text": bookmark.get("clock_text")
+        or bookmarks_mod.format_clock(bookmark.get("position_ms")),
+        "video_path": bookmark.get("video_path") or "",
+        "tags": list(bookmark.get("tags") or []),
+        "primary_tag": bookmark.get("primary_tag") or "",
+        "group": bookmark.get("group") or "",
+        "note": bookmark.get("note") or "",
+        "created_at": float(bookmark.get("created_at") or 0.0),
+        "updated_at": float(bookmark.get("updated_at") or 0.0),
+    }
+
+
+def _bm_flat_entries(groups: list[dict], view: str) -> list[dict]:
+    entries: list[dict] = []
+    if view == "group":
+        for group in groups:
+            entries.extend(group.get("bookmarks") or [])
+    else:
+        for anime in groups:
+            for season in anime.get("seasons") or []:
+                entries.extend(season.get("bookmarks") or [])
+    return entries
+
+
+def _bm_trim_groups(groups: list[dict], view: str, limit: int) -> list[dict]:
+    if limit <= 0:
+        return groups
+    remaining = limit
+    result: list[dict] = []
+    if view == "group":
+        for group in groups:
+            if remaining <= 0:
+                break
+            kept = (group.get("bookmarks") or [])[:remaining]
+            remaining -= len(kept)
+            if kept:
+                result.append(
+                    {"group": group["group"], "count": len(kept), "bookmarks": kept}
+                )
+        return result
+    for anime in groups:
+        if remaining <= 0:
+            break
+        seasons = []
+        for season in anime.get("seasons") or []:
+            if remaining <= 0:
+                break
+            kept = (season.get("bookmarks") or [])[:remaining]
+            remaining -= len(kept)
+            if kept:
+                seasons.append(
+                    {
+                        "season": season["season"],
+                        "season_index": season.get("season_index", 0),
+                        "count": len(kept),
+                        "bookmarks": kept,
+                    }
+                )
+        if seasons:
+            result.append(
+                {
+                    "anime": anime["anime"],
+                    "count": sum(item["count"] for item in seasons),
+                    "seasons": seasons,
+                }
+            )
+    return result
+
+
+def _bm_groups_json(groups: list[dict], view: str) -> list[dict]:
+    if view == "group":
+        return [
+            {
+                "group": group["group"],
+                "count": group["count"],
+                "bookmarks": [_bm_payload(item) for item in group.get("bookmarks") or []],
+            }
+            for group in groups
+        ]
+    return [
+        {
+            "anime": anime["anime"],
+            "count": anime["count"],
+            "seasons": [
+                {
+                    "season": season["season"],
+                    "season_index": season.get("season_index", 0),
+                    "count": season["count"],
+                    "bookmarks": [
+                        _bm_payload(item) for item in season.get("bookmarks") or []
+                    ],
+                }
+                for season in anime.get("seasons") or []
+            ],
+        }
+        for anime in groups
+    ]
+
+
+def _bm_stats_line(store: bookmarks_mod.BookmarkStore, matched: int | None = None) -> str:
+    stats = store.stats()
+    text = (
+        f"共 {stats['bookmarks']} 个书签 · {stats['anime']} 部动漫 · "
+        f"{stats['seasons']} 季 · {stats['groups']} 个分组（未分组 {stats['ungrouped']}）"
+    )
+    if matched is not None:
+        text = f"匹配 {matched} / {stats['bookmarks']} 个书签 · " + text
+    return text
+
+
+def _cmd_bookmarks_list(args: argparse.Namespace, out: OutFn) -> int:
+    store = _bm_store()
+    raw_query = getattr(args, "query", "")
+    if isinstance(raw_query, (list, tuple)):
+        query = " ".join(str(part) for part in raw_query).strip()
+    else:
+        query = str(raw_query or "").strip()
+    tag = str(getattr(args, "tag", "") or "").strip()
+    group = str(getattr(args, "group", "") or "").strip()
+    view = "group" if getattr(args, "view", "anime") == "group" else "anime"
+    if view == "group":
+        groups = store.grouped_by_group(query=query, tag=tag, group=group)
+    else:
+        groups = store.grouped(query=query, tag=tag, group=group)
+    matched = len(_bm_flat_entries(groups, view))
+    limit = max(0, int(getattr(args, "limit", 0) or 0))
+    trimmed = _bm_trim_groups(groups, view, limit)
+    entries = _bm_flat_entries(trimmed, view)
+
+    if args.json:
+        output.emit_json(
+            {
+                "view": view,
+                "query": query,
+                "tag": tag,
+                "group": group,
+                "stats": store.stats(),
+                "matched": matched,
+                "count": len(entries),
+                "groups": _bm_groups_json(trimmed, view),
+            },
+            out,
+        )
+        return EXIT_OK
+
+    out(_bm_stats_line(store, matched if (query or tag or group) else None), "info")
+    if not entries:
+        if query or tag or group:
+            out("没有匹配的书签：换个关键词或清除标签 / 分组筛选试试。", "warn")
+        else:
+            out("还没有书签。在视频播放器内按 T 或点底部「书签」按钮添加。", "info")
+        return EXIT_OK
+
+    if view == "group":
+        headers = ("ID", "分组", "动漫", "季", "集数", "时间", "标签", "备注")
+        rows = [
+            (
+                str(entry.get("id") or ""),
+                _clip(str(entry.get("group") or "未分组"), 12),
+                _clip(str(entry.get("anime") or "未分类动漫"), 18),
+                _clip(str(entry.get("season") or "未分季"), 8),
+                _clip(str(entry.get("episode") or "—"), 12),
+                str(entry.get("clock_text") or ""),
+                _clip(" / ".join(entry.get("tags") or []) or "—", 24),
+                _clip(str(entry.get("note") or "").strip() or "—", 24),
+            )
+            for entry in entries
+        ]
+    else:
+        headers = ("ID", "动漫", "季", "集数", "时间", "分组", "标签", "备注")
+        rows = [
+            (
+                str(entry.get("id") or ""),
+                _clip(str(entry.get("anime") or "未分类动漫"), 18),
+                _clip(str(entry.get("season") or "未分季"), 8),
+                _clip(str(entry.get("episode") or "—"), 12),
+                str(entry.get("clock_text") or ""),
+                _clip(str(entry.get("group") or "—"), 12),
+                _clip(" / ".join(entry.get("tags") or []) or "—", 24),
+                _clip(str(entry.get("note") or "").strip() or "—", 24),
+            )
+            for entry in entries
+        ]
+    output.table(headers, rows, out)
+    if len(entries) < matched:
+        out(f"显示 {len(entries)} / {matched} 条（--limit {limit}）", "info")
+    return EXIT_OK
+
+
+def _cmd_bookmarks_show(args: argparse.Namespace, out: OutFn) -> int:
+    store = _bm_store()
+    entry = store.get_bookmark(args.id)
+    if entry is None:
+        out(f"书签不存在：{args.id}", "error")
+        return EXIT_FAILED
+    bookmark = store.decorate(entry)
+    payload = _bm_payload(bookmark)
+    if args.json:
+        output.emit_json(payload, out)
+        return EXIT_OK
+    tags = list(bookmark.get("tags") or [])
+    tag_text = " / ".join(
+        ("★ " + str(name) if index == 0 else str(name)) for index, name in enumerate(tags)
+    ) or "—"
+    anime = str(bookmark.get("anime") or "未分类动漫")
+    season = str(bookmark.get("season") or "未分季")
+    out(f"书签    #{bookmark.get('id')}  《{anime}》 {season} · {bookmark.get('episode') or '未命名集'}", "ok")
+    out(f"时间    {bookmark.get('clock_text')}（{bookmark.get('time_text')}）", "info")
+    out(f"标签    {tag_text}", "info")
+    out(f"分组    {bookmark.get('group') or '未分组'}", "info")
+    out(f"备注    {str(bookmark.get('note') or '').strip() or '—'}", "info")
+    out(f"视频    {bookmark.get('video_path') or '（未记录）'}", "info")
+    return EXIT_OK
+
+
+def _cmd_bookmarks_edit(args: argparse.Namespace, out: OutFn) -> int:
+    store = _bm_store()
+    entry = store.get_bookmark(args.id)
+    if entry is None:
+        out(f"书签不存在：{args.id}", "error")
+        return EXIT_FAILED
+    changes: dict[str, object] = {}
+    try:
+        if args.tags is not None:
+            raw_tags = [
+                piece.strip()
+                for piece in str(args.tags).replace("，", ",").split(",")
+                if piece.strip()
+            ]
+            if not raw_tags:
+                raise ValueError("请至少选择一个标签。")
+            names: list[str] = []
+            for piece in raw_tags:
+                tag = store.find_tag(piece)
+                if tag is None:
+                    raise ValueError(f"未知标签：{piece}")
+                if tag["name"] not in names:
+                    names.append(tag["name"])
+            changes["tags"] = names
+        if args.primary_tag is not None:
+            tag = store.find_tag(args.primary_tag)
+            if tag is None:
+                raise ValueError(f"未知标签：{args.primary_tag}")
+            final_tags = changes.get("tags") or list(entry.get("tags") or [])
+            if tag["name"] not in final_tags:
+                raise ValueError("主标签必须在已选标签中。")
+            changes["primary_tag"] = tag["name"]
+        if args.group is not None:
+            text = str(args.group).strip()
+            if not text or text.casefold() == bookmarks_mod.UNGROUPED_GROUP.casefold():
+                changes["group"] = ""
+            else:
+                target = store.find_group(text)
+                if target is None:
+                    raise ValueError(f"未知分组：{text}")
+                changes["group"] = str(target["name"])
+        if args.clear_note:
+            changes["note"] = ""
+        elif args.note is not None:
+            changes["note"] = str(args.note).strip()
+        if args.episode is not None:
+            changes["episode"] = args.episode
+        if args.season is not None:
+            changes["season"] = args.season
+        if args.anime is not None:
+            changes["anime"] = args.anime
+        if args.time is not None:
+            position_ms = bookmarks_mod.parse_time_text(args.time)
+            if position_ms is None:
+                raise ValueError(
+                    f"时间点格式非法：{args.time}（用 MM:SS / HH:MM:SS / 秒数）"
+                )
+            changes["position_ms"] = position_ms
+    except ValueError as exc:
+        out(str(exc), "error")
+        return EXIT_FAILED
+    if not changes:
+        out(
+            "没有要修改的字段。可用 --tags / --primary-tag / --group / --note / "
+            "--episode / --season / --anime / --time。",
+            "warn",
+        )
+        return EXIT_USAGE
+
+    if not args.yes:
+        if args.json:
+            output.emit_json({"dry_run": True, "id": args.id, "changes": changes}, out)
+        else:
+            summary = ", ".join(f"{key}={value!r}" for key, value in changes.items())
+            out(f"预演：将更新书签 #{args.id}（{summary}）；确认后加 --yes 才会写入。", "warn")
+        return EXIT_OK
+
+    try:
+        updated = store.update_bookmark(args.id, **changes)
+    except (KeyError, ValueError) as exc:
+        out(str(exc), "error")
+        return EXIT_FAILED
+    bookmark = store.decorate(updated)
+    if args.json:
+        output.emit_json(_bm_payload(bookmark), out)
+        return EXIT_OK
+    out(
+        f"已更新书签 #{bookmark.get('id')}：《{bookmark.get('anime') or '未分类动漫'}》"
+        f" {bookmark.get('episode') or ''} · {bookmark.get('clock_text')}",
+        "ok",
+    )
+    return EXIT_OK
+
+
+def _cmd_bookmarks_delete(args: argparse.Namespace, out: OutFn) -> int:
+    store = _bm_store()
+    entry = store.get_bookmark(args.id)
+    if entry is None:
+        out(f"书签不存在：{args.id}", "error")
+        return EXIT_FAILED
+    bookmark = store.decorate(entry)
+    if not args.yes:
+        if args.json:
+            output.emit_json({"dry_run": True, "bookmark": _bm_payload(bookmark)}, out)
+        else:
+            out(
+                f"将删除书签 #{bookmark.get('id')}：《{bookmark.get('anime') or '未分类动漫'}》"
+                f" {bookmark.get('episode') or ''} · {bookmark.get('clock_text')}；"
+                "确认后加 --yes 才会删除。",
+                "warn",
+            )
+        return EXIT_OK
+    removed = store.delete_bookmark(args.id)
+    if not removed:
+        out(f"书签不存在：{args.id}", "error")
+        return EXIT_FAILED
+    if args.json:
+        output.emit_json({"deleted": True, "id": args.id}, out)
+        return EXIT_OK
+    out(
+        f"已删除书签 #{bookmark.get('id')}：《{bookmark.get('anime') or '未分类动漫'}》"
+        f" {bookmark.get('episode') or ''} · {bookmark.get('clock_text')}",
+        "ok",
+    )
+    return EXIT_OK
+
+
+def _cmd_bookmarks_jump(args: argparse.Namespace, out: OutFn) -> int:
+    store = _bm_store()
+    entry = store.get_bookmark(args.id)
+    if entry is None:
+        out(f"书签不存在：{args.id}", "error")
+        return EXIT_FAILED
+    bookmark = store.decorate(entry)
+    video = str(bookmark.get("video_path") or "").strip()
+    exists = bool(video) and Path(video).is_file()
+    payload = {**_bm_payload(bookmark), "video_exists": exists}
+    if args.json:
+        output.emit_json(payload, out)
+        return EXIT_OK
+    out(
+        f"书签    #{bookmark.get('id')}  《{bookmark.get('anime') or '未分类动漫'}》"
+        f" {bookmark.get('episode') or ''} · {bookmark.get('clock_text')}",
+        "ok",
+    )
+    out(f"视频    {video or '（未记录）'}", "info" if exists or not video else "warn")
+    if video and not exists:
+        out("文件不存在或已移动，播放器可能无法跳转。", "warn")
+    out(f"时间点  {bookmark.get('clock_text')}（{int(bookmark.get('position_ms') or 0)} ms）", "info")
+    out("提示    命令行只输出跳转目标；实际播放请在图形界面双击书签或点「跳转播放」。", "info")
+    return EXIT_OK
+
+
+def _bm_write_reply(
+    args: argparse.Namespace,
+    out: OutFn,
+    payload: dict,
+    message: str,
+    *,
+    ok: bool = True,
+) -> int:
+    if getattr(args, "json", False):
+        output.emit_json(payload, out)
+    else:
+        out(message, "ok" if ok else "warn")
+    return EXIT_OK
+
+
+def _cmd_bookmarks_groups(args: argparse.Namespace, out: OutFn) -> int:
+    store = _bm_store()
+    action = getattr(args, "groups_action", None)
+    if action == "list":
+        groups = store.groups()
+        if args.json:
+            output.emit_json(
+                {"count": len(groups), "ungrouped": store.stats()["ungrouped"], "groups": groups},
+                out,
+            )
+            return EXIT_OK
+        if not groups:
+            out("还没有书签分组。", "info")
+            return EXIT_OK
+        output.table(
+            ("分组", "书签数"),
+            [(str(group["name"]), str(group["count"])) for group in groups],
+            out,
+        )
+        out(f"共 {len(groups)} 个书签分组 · 未分组书签 {store.stats()['ungrouped']} 个", "info")
+        return EXIT_OK
+    try:
+        if action == "create":
+            if not args.yes:
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {"dry_run": True, "action": "create", "name": args.name},
+                    f"预演：将新建书签分组「{args.name}」；确认后加 --yes 才会写入。",
+                    ok=False,
+                )
+            created = store.create_group(args.name)
+            return _bm_write_reply(
+                args,
+                out,
+                {"ok": True, "name": created.get("name")},
+                f"已新建书签分组「{created.get('name')}」。",
+            )
+        if action in ("rename", "delete"):
+            target = store.find_group(args.old if action == "rename" else args.name)
+            if target is None:
+                raise ValueError("分组不存在。")
+            name = str(target["name"])
+            if action == "rename":
+                if not args.yes:
+                    return _bm_write_reply(
+                        args,
+                        out,
+                        {"dry_run": True, "action": "rename", "old": name, "new": args.new},
+                        f"预演：将书签分组「{name}」重命名为「{args.new}」；确认后加 --yes 才会写入。",
+                        ok=False,
+                    )
+                result = store.rename_group(name, args.new)
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {"ok": True, "old": name, "new": result.get("name")},
+                    f"已将书签分组「{name}」重命名为「{result.get('name')}」。",
+                )
+            count = int(target.get("count") or 0)
+            if not args.yes:
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {"dry_run": True, "action": "delete", "name": name, "bookmarks": count},
+                    f"预演：将删除书签分组「{name}」，其中 {count} 条书签回到未分组；"
+                    "确认后加 --yes 才会删除。",
+                    ok=False,
+                )
+            store.delete_group(name)
+            return _bm_write_reply(
+                args,
+                out,
+                {"ok": True, "name": name, "bookmarks_ungrouped": count},
+                f"已删除书签分组「{name}」，{count} 条书签已回到未分组。",
+            )
+    except ValueError as exc:
+        out(str(exc), "error")
+        return EXIT_FAILED
+    out("用法：minxi bookmarks groups list|create|rename|delete …", "warn")
+    return EXIT_USAGE
+
+
+def _bm_tag_source(tag: dict) -> str:
+    if not tag.get("builtin"):
+        return "自定义"
+    return "默认（已改色）" if tag.get("overridden") else "默认"
+
+
+def _cmd_bookmarks_tags(args: argparse.Namespace, out: OutFn) -> int:
+    store = _bm_store()
+    action = getattr(args, "tags_action", None)
+    if action == "list":
+        counts = store.tag_counts()
+        tags = store.all_tags()
+        items = [
+            {
+                "name": tag["name"],
+                "color": tag["color"],
+                "group": tag["group"],
+                "builtin": bool(tag.get("builtin")),
+                "overridden": bool(tag.get("overridden")),
+                "source": _bm_tag_source(tag),
+                "usage": int(counts.get(tag["name"], 0)),
+            }
+            for tag in tags
+        ]
+        if args.json:
+            output.emit_json(
+                {
+                    "count": len(items),
+                    "custom": sum(1 for tag in items if not tag["builtin"]),
+                    "tag_groups": len(store.tag_groups()),
+                    "tags": items,
+                },
+                out,
+            )
+            return EXIT_OK
+        rows = [
+            (
+                str(tag["name"]),
+                str(tag["group"]),
+                str(tag["color"]),
+                str(tag["source"]),
+                str(tag["usage"]),
+            )
+            for tag in items
+        ]
+        output.table(("标签", "分组", "颜色", "来源", "使用次数"), rows, out)
+        out(
+            f"共 {len(items)} 个标签（默认 {len(bookmarks_mod.DEFAULT_TAG_ORDER)} · "
+            f"自定义 {sum(1 for tag in items if not tag['builtin'])}） · "
+            f"标签分组 {len(store.tag_groups())} 个（自建）",
+            "info",
+        )
+        return EXIT_OK
+
+    try:
+        if action == "create":
+            color = bookmarks_mod.normalize_color(args.color)
+            if not color:
+                raise ValueError(f"颜色格式非法：{args.color}（用 #RRGGBB）")
+            if not args.yes:
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {
+                        "dry_run": True,
+                        "action": "create",
+                        "name": args.name,
+                        "color": color,
+                        "group": args.group,
+                    },
+                    f"预演：将新建自定义标签「{args.name}」{color}；确认后加 --yes 才会写入。",
+                    ok=False,
+                )
+            created = store.create_tag(args.name, color, args.group)
+            return _bm_write_reply(
+                args,
+                out,
+                {"ok": True, "tag": created},
+                f"已新建自定义标签「{created.get('name')}」（{created.get('color')}，"
+                f"分组 {created.get('group')}）。",
+            )
+        if action == "recolor":
+            tag = store.find_tag(args.name)
+            if tag is None:
+                raise ValueError(f"未知标签：{args.name}")
+            color = bookmarks_mod.normalize_color(args.color)
+            if not color:
+                raise ValueError(f"颜色格式非法：{args.color}（用 #RRGGBB）")
+            builtin = bool(tag.get("builtin"))
+            if not args.yes:
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {
+                        "dry_run": True,
+                        "action": "recolor",
+                        "name": tag["name"],
+                        "old_color": tag["color"],
+                        "new_color": color,
+                        "builtin": builtin,
+                    },
+                    f"预演：将{'默认' if builtin else '自定义'}标签「{tag['name']}」颜色由 "
+                    f"{tag['color']} 改为 {color}；确认后加 --yes 才会写入。",
+                    ok=False,
+                )
+            if builtin:
+                saved = store.set_default_tag_color(tag["name"], color)
+            else:
+                saved = store.set_custom_tag_color(tag["name"], color)["color"]
+            return _bm_write_reply(
+                args,
+                out,
+                {"ok": True, "name": tag["name"], "color": saved, "builtin": builtin},
+                f"已将标签「{tag['name']}」颜色改为 {saved}。",
+            )
+        if action == "move":
+            tag = store.find_tag(args.name)
+            if tag is None:
+                raise ValueError(f"未知标签：{args.name}")
+            if tag.get("builtin"):
+                raise ValueError("只能调整自定义标签的分组。")
+            if not args.yes:
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {
+                        "dry_run": True,
+                        "action": "move",
+                        "name": tag["name"],
+                        "from_group": tag["group"],
+                        "to_group": args.group,
+                    },
+                    f"预演：将自定义标签「{tag['name']}」从「{tag['group']}」移到「{args.group}」；"
+                    "确认后加 --yes 才会写入。",
+                    ok=False,
+                )
+            moved = store.set_custom_tag_group(tag["name"], args.group)
+            return _bm_write_reply(
+                args,
+                out,
+                {"ok": True, "name": moved["name"], "group": moved.get("group")},
+                f"已将自定义标签「{moved['name']}」移到「{moved.get('group')}」分组。",
+            )
+        if action == "delete":
+            tag = store.find_tag(args.name)
+            if tag is None:
+                raise ValueError(f"未知标签：{args.name}")
+            if tag.get("builtin"):
+                raise ValueError("默认标签不能删除。")
+            if not args.yes:
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {"dry_run": True, "action": "delete", "name": tag["name"]},
+                    f"预演：将删除自定义标签「{tag['name']}」；确认后加 --yes 才会删除。",
+                    ok=False,
+                )
+            store.delete_custom_tag(tag["name"])
+            return _bm_write_reply(
+                args,
+                out,
+                {"ok": True, "deleted": tag["name"]},
+                f"已删除自定义标签「{tag['name']}」。",
+            )
+        if action == "reset-colors":
+            if args.name:
+                if args.name not in bookmarks_mod.DEFAULT_TAG_COLORS:
+                    raise ValueError("只能重置内置默认标签的颜色。")
+                if not args.yes:
+                    return _bm_write_reply(
+                        args,
+                        out,
+                        {"dry_run": True, "action": "reset-color", "name": args.name},
+                        f"预演：将默认标签「{args.name}」颜色恢复为默认值；确认后加 --yes 才会写入。",
+                        ok=False,
+                    )
+                store.reset_default_tag_color(args.name)
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {"ok": True, "name": args.name, "color": bookmarks_mod.DEFAULT_TAG_COLORS[args.name]},
+                    f"已将默认标签「{args.name}」颜色恢复为 "
+                    f"{bookmarks_mod.DEFAULT_TAG_COLORS[args.name]}。",
+                )
+            if not args.yes:
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {"dry_run": True, "action": "reset-colors"},
+                    "预演：将全部默认标签颜色恢复为默认值；确认后加 --yes 才会写入。",
+                    ok=False,
+                )
+            store.reset_default_tag_colors()
+            return _bm_write_reply(
+                args,
+                out,
+                {"ok": True, "reset": list(bookmarks_mod.DEFAULT_TAG_ORDER)},
+                "已将全部默认标签颜色恢复为默认值。",
+            )
+    except ValueError as exc:
+        out(str(exc), "error")
+        return EXIT_FAILED
+    out("用法：minxi bookmarks tags list|create|recolor|move|delete|reset-colors …", "warn")
+    return EXIT_USAGE
+
+
+def _cmd_bookmarks_tag_groups(args: argparse.Namespace, out: OutFn) -> int:
+    store = _bm_store()
+    action = getattr(args, "tag_groups_action", None)
+    if action == "list":
+        usage: dict[str, int] = {}
+        for tag in store.all_tags():
+            group = str(tag.get("group") or bookmarks_mod.CUSTOM_GROUP)
+            usage[group] = usage.get(group, 0) + 1
+        items = [
+            {"name": name, "kind": "builtin", "tag_count": usage.get(name, 0)}
+            for name, _tags in bookmarks_mod.DEFAULT_TAG_GROUPS
+        ]
+        items.extend(
+            {
+                "name": group["name"],
+                "kind": "custom",
+                "tag_count": usage.get(group["name"], 0),
+                "created_at": group.get("created_at", 0.0),
+            }
+            for group in store.tag_groups()
+        )
+        items.append(
+            {
+                "name": bookmarks_mod.CUSTOM_GROUP,
+                "kind": "fallback",
+                "tag_count": usage.get(bookmarks_mod.CUSTOM_GROUP, 0),
+            }
+        )
+        if args.json:
+            output.emit_json({"count": len(items), "groups": items}, out)
+            return EXIT_OK
+        kind_labels = {"builtin": "内置", "custom": "自建", "fallback": "兜底"}
+        output.table(
+            ("标签分组", "类型", "标签数"),
+            [
+                (item["name"], kind_labels[item["kind"]], str(item["tag_count"]))
+                for item in items
+            ],
+            out,
+        )
+        out(
+            f"共 {len(items)} 个标签分组（内置 {len(bookmarks_mod.DEFAULT_TAG_GROUPS)} · "
+            f"自建 {len(store.tag_groups())} · 兜底 1）",
+            "info",
+        )
+        return EXIT_OK
+
+    try:
+        if action == "create":
+            if not args.yes:
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {"dry_run": True, "action": "create", "name": args.name},
+                    f"预演：将新建标签分组「{args.name}」；确认后加 --yes 才会写入。",
+                    ok=False,
+                )
+            created = store.create_tag_group(args.name)
+            return _bm_write_reply(
+                args,
+                out,
+                {"ok": True, "name": created.get("name")},
+                f"已新建标签分组「{created.get('name')}」。",
+            )
+        if action in ("rename", "delete"):
+            target = store.find_tag_group(args.old if action == "rename" else args.name)
+            if target is None:
+                raise ValueError("标签分组不存在。")
+            name = str(target["name"])
+            if action == "rename":
+                if not args.yes:
+                    return _bm_write_reply(
+                        args,
+                        out,
+                        {"dry_run": True, "action": "rename", "old": name, "new": args.new},
+                        f"预演：将标签分组「{name}」重命名为「{args.new}」；确认后加 --yes 才会写入。",
+                        ok=False,
+                    )
+                result = store.rename_tag_group(name, args.new)
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {"ok": True, "old": name, "new": result.get("name")},
+                    f"已将标签分组「{name}」重命名为「{result.get('name')}」。",
+                )
+            count = int(target.get("count") or 0)
+            if not args.yes:
+                return _bm_write_reply(
+                    args,
+                    out,
+                    {"dry_run": True, "action": "delete", "name": name, "tags": count},
+                    f"预演：将删除标签分组「{name}」，其中 {count} 个自定义标签回到「自定义」；"
+                    "确认后加 --yes 才会删除。",
+                    ok=False,
+                )
+            store.delete_tag_group(name)
+            return _bm_write_reply(
+                args,
+                out,
+                {"ok": True, "name": name, "tags_moved": count},
+                f"已删除标签分组「{name}」，{count} 个标签已回到「自定义」分组。",
+            )
+    except ValueError as exc:
+        out(str(exc), "error")
+        return EXIT_FAILED
+    out("用法：minxi bookmarks tag-groups list|create|rename|delete …", "warn")
+    return EXIT_USAGE
+
+
 def _cmd_journal(out: OutFn) -> int:
     journals = journal_mod.list_journals(20)
     if not journals:
@@ -2188,15 +3305,6 @@ def run(argv: list[str], out: OutFn | None = None) -> int:
     if args.command == "subextract":
         return _cmd_subextract(args, out)
 
-    if args.command == "cleanup":
-        verb = getattr(args, "verb", None)
-        if verb == "scan":
-            return _cmd_cleanup_scan(args, out)
-        if verb == "delete":
-            return _cmd_cleanup_delete(args, out)
-        parser.parse_args(["cleanup", "--help"])
-        return EXIT_USAGE
-
     if args.command == "ainame":
         verb = getattr(args, "verb", None)
         if verb == "plan":
@@ -2243,6 +3351,49 @@ def run(argv: list[str], out: OutFn | None = None) -> int:
         if verb == "add":
             return _cmd_anime_add(args, out)
         parser.parse_args(["anime", "--help"])
+        return EXIT_USAGE
+
+    if args.command == "warehouse":
+        verb = getattr(args, "verb", None)
+        if verb == "list":
+            return _cmd_warehouse_list(args, out)
+        if verb == "show":
+            return _cmd_warehouse_show(args, out)
+        if verb == "history":
+            return _cmd_warehouse_history(args, out)
+        parser.parse_args(["warehouse", "--help"])
+        return EXIT_USAGE
+
+    if args.command == "bookmarks":
+        verb = getattr(args, "verb", None)
+        if verb == "list":
+            return _cmd_bookmarks_list(args, out)
+        if verb == "search":
+            return _cmd_bookmarks_list(args, out)
+        if verb == "show":
+            return _cmd_bookmarks_show(args, out)
+        if verb == "edit":
+            return _cmd_bookmarks_edit(args, out)
+        if verb == "delete":
+            return _cmd_bookmarks_delete(args, out)
+        if verb == "jump":
+            return _cmd_bookmarks_jump(args, out)
+        if verb == "groups":
+            if not getattr(args, "groups_action", None):
+                parser.parse_args(["bookmarks", "groups", "--help"])
+                return EXIT_USAGE
+            return _cmd_bookmarks_groups(args, out)
+        if verb == "tags":
+            if not getattr(args, "tags_action", None):
+                parser.parse_args(["bookmarks", "tags", "--help"])
+                return EXIT_USAGE
+            return _cmd_bookmarks_tags(args, out)
+        if verb == "tag-groups":
+            if not getattr(args, "tag_groups_action", None):
+                parser.parse_args(["bookmarks", "tag-groups", "--help"])
+                return EXIT_USAGE
+            return _cmd_bookmarks_tag_groups(args, out)
+        parser.parse_args(["bookmarks", "--help"])
         return EXIT_USAGE
 
     parser.print_help()

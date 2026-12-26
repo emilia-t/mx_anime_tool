@@ -38,7 +38,7 @@ from ..core import watch as watch_mod
 from . import theme
 from .console import ConsoleWidget
 from .task import Task
-from .widgets import NoWheelComboBox, page_header, set_variant
+from .widgets import NoWheelComboBox, set_variant
 
 WORK_COLUMNS = ("作品", "类别", "元数据 / 原名", "资源", "体积", "字幕", "上次播放")
 WORK_WIDTHS = (None, 60, 165, 195, 72, 84, 100)  # None = 拉伸
@@ -377,18 +377,10 @@ class LibraryView(QWidget):
         self._index_path = library_mod.resolve_index_path(cfg.library_index_path)
         self._status_level = ""
 
-        # --- 根目录提示（只读，去设置页修改） ---
-        self.root_label = QLabel("", self)
-        self.root_label.setProperty("role", "hint")
-        self.root_label.setWordWrap(True)
-        self.root_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        # --- 设置入口：根目录 / 索引位置统一在设置页配置 ---
         self.settings_btn = QPushButton("去设置…", self)
         self.settings_btn.setToolTip("番剧 / 剧场版根目录与索引文件位置在设置页配置")
         self.settings_btn.clicked.connect(self.settings_requested.emit)
-        root_row = QHBoxLayout()
-        root_row.setSpacing(8)
-        root_row.addWidget(self.root_label, 1)
-        root_row.addWidget(self.settings_btn, 0, Qt.AlignmentFlag.AlignTop)
 
         # --- 搜索行 ---
         self.search_edit = QLineEdit(self)
@@ -447,6 +439,7 @@ class LibraryView(QWidget):
         action_row.addWidget(self.meta_btn)
         action_row.addWidget(self.meta_manage_btn)
         action_row.addWidget(self.open_btn)
+        action_row.addWidget(self.settings_btn)
 
         self.status = QLabel("", self)
         self.status.setWordWrap(True)
@@ -530,13 +523,6 @@ class LibraryView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(8)
-        layout.addWidget(
-            page_header(
-                "动漫管理",
-                "扫描番剧 / 剧场版根目录并构建独立索引，搜索作品、查看资源与配套设施、补全 Bangumi 元数据。",
-            )
-        )
-        layout.addLayout(root_row)
         layout.addLayout(search_row)
         layout.addLayout(action_row)
         layout.addWidget(self.status)
@@ -575,7 +561,6 @@ class LibraryView(QWidget):
             self._scan_sig = None
         self._tv_root, self._movie_root = tv, movie
         self._index_path = library_mod.resolve_index_path(self.cfg.library_index_path)
-        self._update_root_label()
         if self._busy:
             return
         library = library_mod.load_index(self.cfg.library_index_path)
@@ -583,7 +568,7 @@ class LibraryView(QWidget):
         if library is None:
             if not tv and not movie:
                 self._set_status(
-                    "还没有配置番剧 / 剧场版根目录：请点右上角「去设置…」填写后再扫描构建。",
+                    "还没有配置番剧 / 剧场版根目录：请点「去设置…」填写后再扫描构建。",
                     "warn",
                 )
             else:
@@ -610,14 +595,6 @@ class LibraryView(QWidget):
         """播放进度 / 上次播放集数变化后刷新列表列与资源明细。"""
         if not self._filling and isinstance(self._library, dict):
             self._refresh_works_tree()
-
-    def _update_root_label(self) -> None:
-        tv = self._tv_root or "（未配置）"
-        movie = self._movie_root or "（未配置）"
-        self.root_label.setText(
-            f"番剧根目录：{tv}　·　剧场版根目录：{movie}\n"
-            f"索引文件：{self._index_path}　·　根目录与索引位置在设置页修改"
-        )
 
     def _install_library(self, library: dict | None) -> None:
         self._library = library
@@ -915,7 +892,7 @@ class LibraryView(QWidget):
             return
         tv, movie = self._tv_root, self._movie_root
         if not tv and not movie:
-            self._set_status("还没有配置番剧 / 剧场版根目录，请先点右上角「去设置…」。", "warn")
+            self._set_status("还没有配置番剧 / 剧场版根目录，请先点「去设置…」。", "warn")
             return
         self._echo(["library", "scan"])
         self._set_busy(True)
@@ -949,7 +926,7 @@ class LibraryView(QWidget):
             return
         tv, movie = self._tv_root, self._movie_root
         if not tv and not movie:
-            self._set_status("还没有配置番剧 / 剧场版根目录，请先点右上角「去设置…」。", "warn")
+            self._set_status("还没有配置番剧 / 剧场版根目录，请先点「去设置…」。", "warn")
             return
         llm_cfg = None
         if mode == "ai":

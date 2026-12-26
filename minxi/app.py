@@ -38,12 +38,6 @@ TOOLS: tuple[ToolSpec, ...] = (
         ready=True,
     ),
     ToolSpec(
-        "cleanup",
-        "文件批量删除",
-        "按文件类型统计目录内容，勾选后删除或丢进回收站",
-        ready=True,
-    ),
-    ToolSpec(
         "anime",
         "动漫番剧搜索下载",
         "多站搜索动漫 BT 种子：内置下载器直接下，也可交给比特彗星",
@@ -59,6 +53,12 @@ TOOLS: tuple[ToolSpec, ...] = (
         "warehouse",
         "动漫仓库",
         "以情报卡浏览已构建索引里的作品：封面、评分、集数 / 字幕 / 资源概况，按番剧 / 剧场版筛选",
+        ready=True,
+    ),
+    ToolSpec(
+        "bookmarks",
+        "书签管理",
+        "按动漫 / 季分组管理视频书签：标签管理与配色、说明备注、搜索筛选与一键跳转播放",
         ready=True,
     ),
 )

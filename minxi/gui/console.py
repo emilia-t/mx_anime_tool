@@ -62,9 +62,6 @@ HELP_TEXT = """可用命令
   subextract <目录> [--json]                    递归提取目录下所有 .mkv 的内嵌字幕到同目录
             输出：基础名.extractmx.语言代码.扩展名（如 anime[01].extractmx.jp.ass）
             多流重名加 .s01/.s02；目标已存在则跳过不覆盖；语言未知用 .cc
-  cleanup scan <目录> [-r]                       按文件类型统计数量与体积
-  cleanup delete <目录> --ext mkv,srt [-r] [--trash] --yes
-            不给 --yes 只预演；--trash 丢回收站，否则永久删除
   anime search <关键词…> [--source all] [--limit 20]      多站搜索动漫 BT 资源
   anime get  <关键词…> --index N [--save 目录] --yes       取第 N 条结果并下载
   anime add  <种子路径|URL|magnet:> [--save 目录] --yes    直接下载种子 / 链接
@@ -76,6 +73,16 @@ HELP_TEXT = """可用命令
   library unbind-meta <作品标题或id> --yes       解除元数据绑定
   library search <关键词…> [--category all|tv|movie]
             在已构建的索引里搜索作品；各子命令均可加 --json
+  warehouse list [--type all|tv|movie] [--query 关键词]   列出动漫仓库作品
+  warehouse show <作品标题或id>                 查看作品情报卡详情
+  warehouse history                             查看观看历史
+  bookmarks list [--view anime|group] [--query 关键词] [--tag 标签] [--group 分组]
+  bookmarks search <关键词>                     搜索书签（按 ID / 动漫 / 标签 / 备注）
+  bookmarks show <id>                           查看单条书签详情
+  bookmarks edit <id> [--tags …] [--note …] [--group …] [--time …]
+  bookmarks delete <id> --yes                   删除书签
+  bookmarks jump <id>                           输出跳转目标（视频路径 + 时间点）
+  bookmarks groups | tags | tag-groups          分组 / 标签 / 标签分组管理
   doctor                                        环境自检
   ui                                            打开图形界面
   clear                                         清空终端

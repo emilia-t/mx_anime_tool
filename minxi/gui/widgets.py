@@ -75,9 +75,6 @@ NAV_ICON_BODIES: dict[str, str] = {
         '<rect x="3" y="4" width="18" height="12.5" rx="2"/>'
         '<path d="M7 8h5M7 11h3"/><path d="M12 16.5v4M9.4 18.1L12 20.7l2.6-2.6"/>'
     ),
-    "cleanup": (
-        '<path d="M4 7h16M9 7V4.5h6V7M6.5 7l.9 12.5h9.2L17.5 7M10 11v5M14 11v5"/>'
-    ),
     "anime": '<path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 20h14"/>',
     # 动漫管理：A · 片单 · 卡叠（片单板 + 顶部夹 + 对勾 / 余线）
     "library": (
@@ -93,6 +90,11 @@ NAV_ICON_BODIES: dict[str, str] = {
         '<path d="M12 7L12.91 9.35L15.42 9.49L13.47 11.08L14.12 13.51'
         'L12 12.15L9.88 13.51L10.53 11.08L8.58 9.49L11.09 9.35Z"/>'
         '<path d="M8.6 18.2h6.8"/>'
+    ),
+    # 书签管理：丝带书签 + 顶部圆孔
+    "bookmarks": (
+        '<path d="M6.5 3.5h11a1.5 1.5 0 0 1 1.5 1.5v15.5l-7-4.2-7 4.2V5a1.5 1.5 0 0 1 1.5-1.5Z"/>'
+        '<circle cx="12" cy="9.4" r="1.4"/>'
     ),
     # 齿轮（不用太阳光芒，免得和左下角主题开关的太阳图标混淆）
     "settings": (
@@ -114,10 +116,10 @@ NAV_LABELS: dict[str, str] = {
     "split": "字幕拆分",
     "subcheck": "字幕检查",
     "subextract": "字幕提取",
-    "cleanup": "文件清理",
     "anime": "番剧下载",
     "library": "动漫管理",
     "warehouse": "动漫仓库",
+    "bookmarks": "书签管理",
     "settings": "设置",
 }
 
@@ -143,7 +145,7 @@ def nav_renderer(key: str, color: str) -> QSvgRenderer:
 
 
 def set_variant(button: QPushButton, variant: str) -> None:
-    """给按钮设置样式变体：primary / ghost / danger / dangerSolid / filter。"""
+    """给按钮设置样式变体：primary / soft / ghost / danger / dangerSolid / filter。"""
     button.setProperty("variant", variant)
     button.style().unpolish(button)
     button.style().polish(button)
@@ -1231,13 +1233,23 @@ class GripSplitter(QSplitter):
 
 
 class MetricStrip(QFrame):
-    """顶栏右侧的四格指标：字幕 / 视频 / 已配 / 待定。"""
+    """四格指标条（字幕 / 视频 / 已配 / 待定），支持 ``compact`` 紧凑样式以嵌入按钮行。"""
 
-    def __init__(self, specs: Iterable[tuple[str, str]], parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        specs: Iterable[tuple[str, str]],
+        parent: QWidget | None = None,
+        *,
+        compact: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("metricStrip")
-        self.setFixedHeight(52)
+        self.setProperty("compact", compact)
+        self.setFixedHeight(36 if compact else 52)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        cell_width = 52 if compact else 64
+        cell_padding = 9 if compact else 14
+        cell_spacing = 1 if compact else 2
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -1251,10 +1263,10 @@ class MetricStrip(QFrame):
                 divider.setFixedWidth(1)
                 layout.addWidget(divider)
             cell = QWidget(self)
-            cell.setMinimumWidth(64)
+            cell.setMinimumWidth(cell_width)
             column = QVBoxLayout(cell)
-            column.setContentsMargins(14, 0, 14, 0)
-            column.setSpacing(2)
+            column.setContentsMargins(cell_padding, 0, cell_padding, 0)
+            column.setSpacing(cell_spacing)
             column.addStretch(1)
             label = QLabel(caption, cell)
             label.setObjectName("metricLabel")

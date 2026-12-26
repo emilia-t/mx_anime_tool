@@ -675,6 +675,17 @@ QPushButton[variant="primary"] {{
 QPushButton[variant="primary"]:hover {{ background: {PRIMARY_HOVER}; border-color: {PRIMARY_HOVER}; }}
 QPushButton[variant="primary"]:pressed {{ background: {PRIMARY_PRESSED}; border-color: {PRIMARY_PRESSED}; }}
 QPushButton[variant="primary"]:disabled {{ background: {PRIMARY_DISABLED_BG}; border-color: {PRIMARY_DISABLED_LINE}; color: {PRIMARY_DISABLED_TEXT}; }}
+QPushButton[variant="soft"] {{
+    background: transparent; border-color: {LINE_2}; color: {GHOST_TEXT};
+    padding: 0 12px; font-weight: 500;
+}}
+QPushButton[variant="soft"]:hover {{
+    background: {BTN_HOVER_BG}; border-color: {BTN_HOVER_LINE}; color: {BTN_TEXT};
+}}
+QPushButton[variant="soft"]:pressed {{ background: {BTN_PRESSED_BG}; }}
+QPushButton[variant="soft"]:disabled {{
+    background: transparent; border-color: {LINE}; color: {BTN_DISABLED_TEXT};
+}}
 QPushButton[variant="ghost"] {{ background: transparent; border-color: transparent; color: {GHOST_TEXT}; padding: 0 10px; }}
 QPushButton[variant="ghost"]:hover {{ background: {GHOST_HOVER_BG}; color: {GHOST_HOVER_TEXT}; border-color: transparent; }}
 QPushButton[variant="ghost"]:disabled {{ background: transparent; border-color: transparent; color: {GHOST_DISABLED}; }}
@@ -869,6 +880,30 @@ QLabel#restartHint {{
     color: {NOTICE_TEXT}; background: {NOTICE_BG}; border: 1px solid {NOTICE_BORDER};
     border-radius: 6px; padding: 7px 10px;
 }}
+
+/* ── 设置页卡片 ─────────────────────────────────────── */
+QFrame#settingsCard {{
+    background: {PANEL}; border: 1px solid {CARD_LINE}; border-radius: 12px;
+}}
+QFrame#cardAccent {{
+    background: {TEAL}; border: none; border-radius: 2px;
+}}
+QLabel[role="cardTitle"] {{
+    font-size: 14px; font-weight: 600; color: {TITLE};
+}}
+QLabel[role="cardSub"] {{
+    font-size: 11.5px; color: {HINT};
+}}
+QFrame#settingsCard QLineEdit,
+QFrame#settingsCard QSpinBox,
+QFrame#settingsCard QComboBox {{
+    border-radius: 8px;
+}}
+QFrame#settingsCard QPushButton {{ border-radius: 8px; }}
+QFrame#settingsCard QPushButton[variant="pill"] {{
+    border-radius: 17px; padding: 0 14px;
+}}
+QFrame#settingsCard QFrame#ruleLine {{ background: {LINE}; }}
 QFrame#ruleLine {{ background: {RULE_LINE}; border: none; }}
 
 QFrame#field {{ background: {FIELD_BG}; border: 1px solid {FIELD_BORDER}; border-radius: 6px; }}
@@ -888,6 +923,9 @@ QPushButton#browseBtn {{
 QPushButton#browseBtn:hover {{ background: {BROWSE_HOVER_BG}; color: {BROWSE_HOVER_TEXT}; border-left-color: {BROWSE_LINE}; }}
 
 QFrame#metricStrip {{ background: {METRIC_BG}; border: 1px solid {METRIC_BORDER}; border-radius: 9px; }}
+QFrame#metricStrip[compact="true"] {{ border-radius: 8px; }}
+QFrame#metricStrip[compact="true"] QLabel#metricLabel {{ font-size: 9.5px; }}
+QFrame#metricStrip[compact="true"] QLabel#metricValue {{ font-size: 13px; }}
 QLabel#metricLabel {{ font-size: 10px; color: {METRIC_LABEL}; }}
 QLabel#metricValue {{ font-family: "Cascadia Mono", Consolas, "Courier New"; font-size: 15px; font-weight: 600; color: {METRIC_VALUE}; }}
 QFrame#metricDiv {{ background: {METRIC_DIV}; border: none; }}
