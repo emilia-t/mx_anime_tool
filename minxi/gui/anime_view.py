@@ -665,7 +665,7 @@ class AnimeView(QWidget):
                 QMessageBox.warning(
                     self,
                     "比特彗星不可用",
-                    f"{probe.message}\n\n请到设置页填写 BitComet 程序目录，或把下载方式改成内置下载器。",
+                    f"{probe.message}\n\n请到设置页填写比特彗星目录，或把下载方式改成内置下载器。",
                 )
                 self.settings_requested.emit()
                 return

@@ -19,6 +19,7 @@ import html
 import math
 import os
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -35,7 +36,9 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
+    QFont,
     QFontMetrics,
+    QFontMetricsF,
     QIcon,
     QImage,
     QKeySequence,
@@ -69,6 +72,7 @@ from PySide6.QtWidgets import (
 from ..core import bookmarks as bookmarks_mod
 from ..core import config as config_mod
 from ..core import framegen
+from ..core import mkv as mkv_mod
 from ..core import player as player_mod
 from ..core import superres
 from . import theme
@@ -98,6 +102,7 @@ SPEEDS: tuple[tuple[str, float], ...] = (
     ("2.0x", 2.0),
 )
 POLL_MS = 50
+SUB_ANIM_MS = 33  # 字幕动画刷新间隔（约 30fps，平滑滚动/位移又不过度占用主线程）
 HUD_HIDE_MS = 3000  # 播放中静止这么久后收起悬浮控件与光标
 CLICK_DELAY_MS = 220  # 单击 / 双击区分窗口（单击切播放，双击切全屏）
 
@@ -123,9 +128,25 @@ EPISODE_PANEL_CHROME_H = 88  # 面板上下边距 + 标题行 + 间距 + 底部�
 EPISODE_ITEM_H = 32
 EPISODE_ITEM_GAP = 6
 
+# ---- 加载界面（灰色画面 + 中央点状环形动效）----
+LOADING_BG = "#3A3A3A"  # 中性灰底，不跟随应用主题
+LOADING_DOT_COLOR = "#F2F2F2"
+LOADING_DOT_COUNT = 12
+LOADING_RING_RADIUS = 22.0
+LOADING_DOT_RADIUS = 3.4
+LOADING_FRAME_MS = 16
+LOADING_SPIN_PERIOD_MS = 1050.0  # 点状高亮绕环一圈的时长
+LOADING_GUARD_MS = 30_000  # 兜底：后端迟迟不给信号时也不要永久停在加载页
+
 
 class SubtitleOverlay(QWidget):
-    """覆盖在视频上的透明字幕层：白字黑描边，按视频实际显示区域底部居中。"""
+    """覆盖在视频上的透明字幕层。
+
+    普通字幕保持白字黑描边、底部居中；ASS 里带坐标 / 动画 / Banner 效果的
+    事件由 ``SubtitleFrame.layers`` 驱动，按脚本坐标映射到视频显示区域绘制。
+    字形路径按（字体、字号、文本）缓存，滚动与逐帧动画只做平移 / 缩放 / 透明度，
+    不会每帧重新排版描边整段文字。
+    """
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -133,6 +154,7 @@ class SubtitleOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self._text = ""
+        self._frame = None  # type: ignore[assignment]
         self._image: QImage | None = None
         self._image_box = (0, 0, 0, 0)
         self._image_video = (0, 0)
@@ -141,14 +163,32 @@ class SubtitleOverlay(QWidget):
         self._placeholder_title = "在「动漫仓库」点击「立即播放」开始观看"
         self._placeholder_sub = "播放页会留在顶部标签栏，可多开 / 随时切换；切到其他工具也会继续播放"
         self._bottom_reserve = 0.0
+        # 样式层文字 → 预渲染的透明贴图（QPainterPath 只在首次出现时栅格化一次）
+        self._sprite_cache: dict[tuple, tuple] = {}
+        # 普通底部字幕整块 → 预渲染贴图（避免滚动字幕每帧重描一遍底部文字）
+        self._plain_cache: dict[tuple, tuple] = {}
 
     def set_text(self, text: str) -> None:
         text = text or ""
-        if text != self._text or (not text and self._image is not None):
+        had_frame = self._frame is not None
+        if text != self._text or (not text and self._image is not None) or had_frame:
+            self._frame = None
             self._text = text
             if not text:
                 self._image = None
             self.update()
+
+    def set_frame(self, frame) -> None:
+        """显示某一时刻的完整字幕画面（纯文本 + ASS 样式层）。"""
+        if frame is None:
+            frame = player_mod.SubtitleFrame()
+        if frame == self._frame:
+            return
+        self._frame = frame
+        self._text = frame.plain_text or ""
+        if self._text or frame.layers:
+            self._image = None
+        self.update()
 
     def set_image(
         self,
@@ -167,6 +207,7 @@ class SubtitleOverlay(QWidget):
                 self._image = None
                 self.update()
             return
+        self._frame = None
         box = (int(x), int(y), int(width), int(height))
         video = (int(video_width), int(video_height))
         if image is self._image and box == self._image_box and video == self._image_video:
@@ -220,6 +261,379 @@ class SubtitleOverlay(QWidget):
             out.append(current.strip())
         return out or [line]
 
+    def _display_rect(self) -> QRectF:
+        rect = self._video_rect
+        if rect.width() <= 20 or rect.height() <= 20:
+            rect = QRectF(self.rect())
+        return rect
+
+    def _bottom_y(self, rect: QRectF) -> float:
+        return (
+            rect.bottom()
+            - max(10.0, rect.height() * 0.045)
+            - min(self._bottom_reserve, rect.height() * 0.25)
+        )
+
+    # ------------------------------------------------------------------ ASS 样式层
+
+    @staticmethod
+    def _layer_font(layer, px_size: int, spacing: float) -> QFont:
+        style = layer.style
+        font = QFont()
+        families = list(theme.SANS_FAMILIES)
+        if style.font:
+            families = [style.font] + [name for name in families if name != style.font]
+        font.setFamilies(families)
+        font.setPixelSize(max(1, int(px_size)))
+        font.setWeight(QFont.Weight.Bold if style.bold else QFont.Weight.Normal)
+        font.setItalic(bool(style.italic))
+        if abs(spacing) > 1e-6:
+            font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, spacing)
+        return font
+
+    @staticmethod
+    def _split_run_lines(runs):
+        """把带颜色 / 换行的 run 序列拆成按行分组的 run 列表。"""
+        lines: list[tuple] = []
+        current: list = []
+        for run in runs or ():
+            parts = (run.text or "").split("\n")
+            for index, part in enumerate(parts):
+                if index:
+                    lines.append(tuple(current))
+                    current = []
+                if part:
+                    if run.text == "\n":
+                        continue
+                    current.append(
+                        player_mod.SubtitleRun(part, run.color, run.outline_color)
+                    )
+        lines.append(tuple(current))
+        return lines
+
+    def _layer_lines(self, layer):
+        runs = layer.runs
+        if runs:
+            return self._split_run_lines(runs)
+        return self._split_run_lines((player_mod.SubtitleRun(layer.text or ""),))
+
+    def _text_sprite(
+        self,
+        line,
+        layer,
+        px_size: int,
+        spacing: float,
+        outline_px: float,
+    ):
+        """返回 (透明 QPixmap, 相对基线的包围盒, 宽度, ascent, descent)。
+
+        ``line`` 可以是纯字符串，也可以是同一行里带不同颜色的 ``SubtitleRun``
+        序列。中文描边路径（CJK 字形 + 圆角描边）在 Windows 上单次
+        ``strokePath`` 就要几十毫秒；滚动 / 逐字动画每帧只平移、缩放和改
+        透明度，所以把描边和填充一次性画进带 DPR 的透明位图，后续帧直接
+        blit 位图；不同颜色分段共用同一张行贴图，仍只做一次位图拷贝。
+        """
+        style = layer.style
+        if isinstance(line, str):
+            raw_runs = (player_mod.SubtitleRun(line),)
+        else:
+            raw_runs = tuple(line or ())
+        segments: list[tuple[str, str, str]] = []
+        for run in raw_runs:
+            piece = run.text or ""
+            if not piece:
+                continue
+            fill = run.color or style.primary_color or "#FFFFFF"
+            outline_color = run.outline_color or style.outline_color or "#000000"
+            segments.append((piece, fill, outline_color))
+        if not segments:
+            segments = [("", style.primary_color or "#FFFFFF", style.outline_color or "#000000")]
+        full_text = "".join(piece for piece, _fill, _outline in segments)
+        outline = max(0.0, float(style.outline))
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        key = (
+            style.font,
+            bool(style.bold),
+            bool(style.italic),
+            int(px_size),
+            round(float(spacing), 2),
+            round(float(outline_px), 2),
+            tuple(segments),
+            round(dpr, 3),
+        )
+        cached = self._sprite_cache.get(key)
+        if cached is not None:
+            return cached
+        font = self._layer_font(layer, px_size, spacing)
+        fm = QFontMetricsF(font)
+        width = fm.horizontalAdvance(full_text) if full_text else 0.0
+        ascent = fm.ascent()
+        descent = fm.descent()
+        paths: list[tuple[QPainterPath, str, str]] = []
+        bounds = QRectF()
+        prefix = ""
+        for piece, fill, outline_color in segments:
+            path = QPainterPath()
+            if piece:
+                offset_x = fm.horizontalAdvance(prefix) if prefix else 0.0
+                path.addText(QPointF(offset_x, 0.0), font, piece)
+                prefix += piece
+            if path.isEmpty():
+                continue
+            piece_bounds = path.boundingRect()
+            bounds = piece_bounds if bounds.isEmpty() else bounds.united(piece_bounds)
+            paths.append((path, fill, outline_color))
+        if bounds.isEmpty():
+            bounds = QRectF(0.0, -ascent, max(0.0, width), max(1.0, ascent + descent))
+        pad = (outline_px * 0.5 if outline > 0 else 0.0) + 2.0
+        bounds = bounds.adjusted(-pad, -pad, pad, pad)
+        pix = QPixmap(
+            max(1, math.ceil(bounds.width() * dpr)),
+            max(1, math.ceil(bounds.height() * dpr)),
+        )
+        pix.fill(Qt.GlobalColor.transparent)
+        pix.setDevicePixelRatio(dpr)
+        if paths:
+            painter = QPainter(pix)
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+                painter.translate(-bounds.left(), -bounds.top())
+                if outline > 0:
+                    for path, _fill, outline_color in paths:
+                        pen = QPen(
+                            QColor(outline_color),
+                            max(1.6, outline_px),
+                            Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap,
+                            Qt.PenJoinStyle.RoundJoin,
+                        )
+                        painter.strokePath(path, pen)
+                for path, fill, _outline_color in paths:
+                    painter.fillPath(path, QColor(fill))
+            finally:
+                painter.end()
+        entry = (pix, bounds, width, ascent, descent)
+        if len(self._sprite_cache) >= 512:
+            self._sprite_cache.clear()
+        self._sprite_cache[key] = entry
+        return entry
+
+    @staticmethod
+    def _group_layers(layers):
+        groups: dict[tuple, list] = {}
+        for layer in layers:
+            if layer.kind == "banner":
+                key = (
+                    "banner",
+                    layer.text,
+                    layer.style,
+                    layer.runs,
+                    layer.elapsed_ms,
+                    layer.banner_delay,
+                    bool(layer.banner_ltr),
+                    layer.banner_fade,
+                )
+            else:
+                key = (
+                    "text",
+                    layer.text,
+                    layer.style,
+                    layer.runs,
+                    bool(layer.fixed),
+                    round(float(layer.x), 2),
+                    round(float(layer.y), 2),
+                    int(layer.align),
+                    round(float(layer.scale_x), 3),
+                    round(float(layer.scale_y), 3),
+                )
+            entry = groups.get(key)
+            if entry is None:
+                groups[key] = [layer, max(0.0, min(1.0, float(layer.opacity)))]
+            else:
+                prev = entry[1]
+                cur = max(0.0, min(1.0, float(layer.opacity)))
+                # 同一位置叠了多层半透明事件（如 4 层描边 / 渐显）：合并透明度，少画几次
+                entry[1] = 1.0 - (1.0 - prev) * (1.0 - cur)
+        return list(groups.values())
+
+    @staticmethod
+    def _boxes_overlap(a, b) -> bool:
+        return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+    def _collision_shift(
+        self,
+        box,
+        placed: list[tuple[float, float, float, float]],
+        v_mode: int,
+        gap: float,
+    ) -> float:
+        """与已排版图层重叠时上下挪开：顶部对齐往下推、底部对齐往上推。"""
+        if box is None:
+            return 0.0
+        left, top, right, bottom = box
+        dy = 0.0
+        for _ in range(len(placed) + 2):
+            moved = (left, top + dy, right, bottom + dy)
+            hits = [other for other in placed if self._boxes_overlap(moved, other)]
+            if not hits:
+                return dy
+            if v_mode == 0:  # 底部对齐：整体上移，放到碰撞图层上方
+                target = min(other[1] for other in hits) - gap
+                dy += target - (bottom + dy)
+            else:  # 顶部 / 居中：整体下移，放到碰撞图层下方
+                target = max(other[3] for other in hits) + gap
+                dy += target - (top + dy)
+        return dy
+
+    def _text_layer_geometry(self, layer, rect: QRectF, sx: float, sy: float):
+        style = layer.style
+        px_size = max(1, int(round(style.size * sy)))
+        spacing = float(style.spacing) * sx
+        ax = rect.left() + float(layer.x) * sx
+        ay = rect.top() + float(layer.y) * sy
+        lines = self._layer_lines(layer)
+        align = int(layer.align) if 1 <= int(layer.align) <= 9 else 2
+        h_mode = (align - 1) % 3  # 0 左 / 1 中 / 2 右
+        v_mode = (align - 1) // 3  # 0 下 / 1 中 / 2 上
+        outline_px = self._outline_px(style, sy)
+        sprites = [
+            self._text_sprite(line_runs, layer, px_size, spacing, outline_px)
+            for line_runs in lines
+        ]
+        line_gap = max(1.0, px_size * 0.12)
+        heights = [max(1.0, sprite[3] + sprite[4]) for sprite in sprites]
+        total_h = sum(heights) + line_gap * max(0, len(heights) - 1)
+        if v_mode == 2:  # 顶部对齐：y 是文字块上沿
+            block_top = 0.0
+        elif v_mode == 1:  # 垂直居中
+            block_top = -total_h / 2.0
+        else:  # 底部对齐：y 是文字块下沿
+            block_top = -total_h
+        scale_x = float(layer.scale_x)
+        scale_y = float(layer.scale_y)
+        cursor_y = block_top
+        placements: list[tuple[QPointF, QPixmap]] = []
+        left = top = right = bottom = None
+        for (pix, bounds, width, ascent, _descent), line_h in zip(sprites, heights):
+            if h_mode == 2:
+                off_x = -width
+            elif h_mode == 1:
+                off_x = -width / 2.0
+            else:
+                off_x = 0.0
+            baseline = cursor_y + ascent
+            draw_x = off_x + float(bounds.left())
+            draw_y = baseline + float(bounds.top())
+            placements.append((QPointF(draw_x, draw_y), pix))
+            x1 = ax + draw_x * scale_x
+            x2 = ax + (draw_x + bounds.width()) * scale_x
+            y1 = ay + draw_y * scale_y
+            y2 = ay + (draw_y + bounds.height()) * scale_y
+            left = x1 if left is None else min(left, x1)
+            right = x2 if right is None else max(right, x2)
+            top = y1 if top is None else min(top, y1)
+            bottom = y2 if bottom is None else max(bottom, y2)
+            cursor_y += line_h + line_gap
+        box = (left, top, right, bottom) if left is not None else None
+        return ax, ay, scale_x, scale_y, placements, box, v_mode, line_gap
+
+    def _paint_frame_layers(self, painter: QPainter, rect: QRectF) -> None:
+        frame = self._frame
+        if frame is None or not frame.layers:
+            return
+        res_x = max(1.0, float(frame.play_res_x))
+        res_y = max(1.0, float(frame.play_res_y))
+        sx = rect.width() / res_x
+        sy = rect.height() / res_y
+        painter.save()
+        painter.setClipRect(rect)
+        placed: list[tuple[float, float, float, float]] = []
+        for layer, opacity in self._group_layers(frame.layers):
+            if opacity <= 0.004:
+                continue
+            if layer.kind == "banner":
+                self._paint_banner_layer(painter, rect, layer, opacity, sx, sy)
+                continue
+            geometry = self._text_layer_geometry(layer, rect, sx, sy)
+            box = geometry[5]
+            y_shift = 0.0
+            if not layer.fixed and box is not None:
+                y_shift = self._collision_shift(box, placed, geometry[6], geometry[7])
+                placed.append((box[0], box[1] + y_shift, box[2], box[3] + y_shift))
+            self._paint_text_layer(painter, layer, opacity, geometry, y_shift)
+        painter.restore()
+
+    @staticmethod
+    def _outline_px(style, sy: float) -> float:
+        outline = max(0.0, float(style.outline))
+        if outline <= 0.0:
+            return 0.0
+        return max(1.6, outline * 2.0 * sy)
+
+    def _paint_text_layer(
+        self,
+        painter: QPainter,
+        layer,
+        opacity: float,
+        geometry,
+        y_shift: float = 0.0,
+    ) -> None:
+        ax, ay, scale_x, scale_y, placements, _box, _v_mode, _line_gap = geometry
+        painter.save()
+        painter.setOpacity(opacity)
+        if abs(scale_x - 1.0) > 1e-4 or abs(scale_y - 1.0) > 1e-4:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.translate(ax, ay + y_shift)
+        painter.scale(scale_x, scale_y)
+        for pos, pix in placements:
+            painter.drawPixmap(pos, pix)
+        painter.restore()
+
+    def _paint_banner_layer(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        layer,
+        opacity: float,
+        sx: float,
+        sy: float,
+    ) -> None:
+        if not layer.text:
+            return
+        style = layer.style
+        px_size = max(1, int(round(style.size * sy)))
+        spacing = float(style.spacing) * sx
+        outline_px = self._outline_px(style, sy)
+        if layer.runs:
+            banner_runs = []
+            for run in layer.runs:
+                piece = (run.text or "").replace("\n", " ")
+                if piece:
+                    banner_runs.append(
+                        player_mod.SubtitleRun(piece, run.color, run.outline_color)
+                    )
+            line_runs = tuple(banner_runs)
+        else:
+            line_runs = (player_mod.SubtitleRun(layer.text or ""),)
+        pix, bounds, width, ascent, _descent = self._text_sprite(
+            line_runs, layer, px_size, spacing, outline_px
+        )
+        delay = max(0.001, float(layer.banner_delay))
+        moved = float(layer.elapsed_ms) / delay * sx  # 每 delay 毫秒移动 1 个脚本像素
+        if layer.banner_ltr:
+            left = rect.left() - width + moved
+        else:
+            left = rect.right() - moved
+        top = rect.top() + float(style.margin_v) * sy
+        baseline = top + ascent
+        painter.save()
+        painter.setOpacity(opacity)
+        painter.drawPixmap(QPointF(left + bounds.left(), baseline + bounds.top()), pix)
+        painter.restore()
+
+    # ------------------------------------------------------------------ 绘制
+
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         painter = QPainter(self)
         painter.setRenderHints(
@@ -230,13 +644,13 @@ class SubtitleOverlay(QWidget):
             self._paint_placeholder(painter, viewport)
             painter.end()
             return
-        if not self._text and self._image is None:
+        frame = self._frame
+        text = frame.plain_text if frame is not None else self._text
+        if not text and self._image is None and not (frame is not None and frame.layers):
             painter.end()
             return
 
-        rect = self._video_rect
-        if rect.width() <= 20 or rect.height() <= 20:
-            rect = viewport
+        rect = self._display_rect()
         if self._image is not None:
             video_w, video_h = self._image_video
             if video_w <= 0 or video_h <= 0:
@@ -252,59 +666,190 @@ class SubtitleOverlay(QWidget):
                     ih * sy,
                 )
                 # 控制层出现时把贴近底部的图形字幕上移，避免被遮挡
-                free_bottom = (
-                    rect.bottom()
-                    - max(10.0, rect.height() * 0.045)
-                    - min(self._bottom_reserve, rect.height() * 0.25)
-                )
+                free_bottom = self._bottom_y(rect)
                 if target.bottom() > free_bottom:
                     target.translate(0.0, free_bottom - target.bottom())
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
                 painter.drawImage(target, self._image)
-        if not self._text:
-            painter.end()
-            return
+        if frame is not None and frame.layers:
+            self._paint_frame_layers(painter, rect)
+        if text:
+            plain_runs = frame.plain_runs if frame is not None else ()
+            self._paint_plain_text(painter, rect, text, plain_runs)
+        painter.end()
 
-        bottom = (
-            rect.bottom()
-            - max(10.0, rect.height() * 0.045)
-            - min(self._bottom_reserve, rect.height() * 0.25)
+    def _paint_plain_text(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        text: str,
+        runs=(),
+    ) -> None:
+        if not text:
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        runs_key = tuple(
+            (run.text, run.color, run.outline_color) for run in runs
         )
+        key = (
+            text,
+            runs_key,
+            round(rect.left(), 2),
+            round(rect.top(), 2),
+            round(rect.width(), 2),
+            round(rect.height(), 2),
+            round(self._bottom_reserve, 2),
+            round(dpr, 3),
+        )
+        cached = self._plain_cache.get(key)
+        if cached is None:
+            cached = self._build_plain_sprite(rect, text, dpr, runs)
+            if cached is None:
+                return
+            if len(self._plain_cache) >= 8:
+                self._plain_cache.clear()
+            self._plain_cache[key] = cached
+        pix, origin = cached
+        painter.drawPixmap(origin, pix)
+
+    def _build_plain_sprite(self, rect: QRectF, text: str, dpr: float, runs=()):
+        """把普通底部字幕（含换行、居中、黑描边与分段颜色）渲染成一张透明贴图。"""
+        bottom = self._bottom_y(rect)
         max_width = max(60.0, rect.width() * 0.90)
         font_px = int(round(max(16, min(56, rect.height() * 0.052))))
         font = theme.ui_font(font_px, 600)
         fm = QFontMetrics(font)
-        lines: list[str] = []
-        for paragraph in self._text.split("\n"):
-            if paragraph.strip():
-                lines.extend(self._wrap(paragraph.strip(), fm, max_width))
-        if not lines:
-            painter.end()
-            return
+        if runs:
+            source_lines = self._split_run_lines(runs)
+        else:
+            source_lines = tuple(
+                (player_mod.SubtitleRun(part),) for part in text.split("\n")
+            )
+
+        def to_segments(chars):
+            segs: list[tuple[str, str, str]] = []
+            for ch, fill, outline_color in chars:
+                if segs and segs[-1][1] == fill and segs[-1][2] == outline_color:
+                    segs[-1] = (segs[-1][0] + ch, fill, outline_color)
+                else:
+                    segs.append((ch, fill, outline_color))
+            return segs
+
+        def wrap_chars(chars):
+            if fm.horizontalAdvance("".join(ch for ch, _f, _o in chars)) <= max_width:
+                return [chars]
+            lines: list[list[tuple[str, str, str]]] = []
+            current: list[tuple[str, str, str]] = []
+            for item in chars:
+                ch = item[0]
+                if current:
+                    current_text = "".join(c for c, _f, _o in current)
+                    if fm.horizontalAdvance(current_text + ch) > max_width:
+                        cut = current_text.rfind(" ")
+                        if 0 < cut < len(current_text) - 1:
+                            lines.append(current[:cut])
+                            current = list(current[cut + 1 :])
+                            while current and current[0][0].isspace():
+                                current.pop(0)
+                            if not ch.isspace():
+                                current.append(item)
+                        else:
+                            lines.append(current)
+                            current = [] if ch.isspace() else [item]
+                        continue
+                current.append(item)
+            if current:
+                lines.append(current)
+            cleaned: list[list[tuple[str, str, str]]] = []
+            for line in lines:
+                while line and line[-1][0].isspace():
+                    line.pop()
+                if line:
+                    cleaned.append(line)
+            return cleaned
+
+        wrapped_lines: list[list[tuple[str, str, str]]] = []
+        for line_runs in source_lines:
+            chars: list[tuple[str, str, str]] = []
+            for run in line_runs:
+                fill = run.color or "#F7FAFC"
+                outline_color = run.outline_color or ""
+                for ch in run.text or "":
+                    chars.append((ch, fill, outline_color))
+            while chars and chars[0][0].isspace():
+                chars.pop(0)
+            while chars and chars[-1][0].isspace():
+                chars.pop()
+            if not chars:
+                continue
+            for wrapped in wrap_chars(chars):
+                segments = to_segments(wrapped)
+                if segments:
+                    wrapped_lines.append(segments)
+        if not wrapped_lines:
+            return None
 
         line_gap = max(2.0, font_px * 0.16)
         line_height = fm.height()
-        total_height = len(lines) * line_height + (len(lines) - 1) * line_gap
+        total_height = len(wrapped_lines) * line_height + (len(wrapped_lines) - 1) * line_gap
         top = max(rect.top() + 4, bottom - total_height)
 
-        path = QPainterPath()
+        paths: list[tuple[QPainterPath, str, str]] = []
+        bounds = QRectF()
         y = top
-        for line in lines:
-            width = fm.horizontalAdvance(line)
+        for segments in wrapped_lines:
+            line_text = "".join(part for part, _fill, _outline in segments)
+            width = fm.horizontalAdvance(line_text)
             x = rect.center().x() - width / 2.0
-            path.addText(QPointF(x, y + fm.ascent()), font, line)
+            baseline = y + fm.ascent()
+            prefix = ""
+            for part, fill, outline_color in segments:
+                offset = fm.horizontalAdvance(prefix) if prefix else 0.0
+                path = QPainterPath()
+                path.addText(QPointF(x + offset, baseline), font, part)
+                piece_bounds = path.boundingRect()
+                bounds = piece_bounds if bounds.isEmpty() else bounds.united(piece_bounds)
+                paths.append((path, fill, outline_color))
+                prefix += part
             y += line_height + line_gap
+        if bounds.isEmpty():
+            return None
 
-        outline = QPen(
-            QColor(0, 0, 0, 235),
-            max(3.0, font_px * 0.13),
-            Qt.PenStyle.SolidLine,
-            Qt.PenCapStyle.RoundCap,
-            Qt.PenJoinStyle.RoundJoin,
+        outline_px = max(3.0, font_px * 0.13)
+        pad = outline_px * 0.5 + 2.0
+        bounds = bounds.adjusted(-pad, -pad, pad, pad)
+        pix = QPixmap(
+            max(1, math.ceil(bounds.width() * dpr)),
+            max(1, math.ceil(bounds.height() * dpr)),
         )
-        painter.strokePath(path, outline)
-        painter.fillPath(path, QColor("#F7FAFC"))
-        painter.end()
+        pix.fill(Qt.GlobalColor.transparent)
+        pix.setDevicePixelRatio(dpr)
+        painter = QPainter(pix)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            painter.translate(-bounds.left(), -bounds.top())
+            for path, _fill, outline_color in paths:
+                pen_color = QColor(outline_color) if outline_color else QColor(0, 0, 0)
+                if not pen_color.isValid():
+                    pen_color = QColor(0, 0, 0)
+                pen_color.setAlpha(235)
+                outline = QPen(
+                    pen_color,
+                    outline_px,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+                painter.strokePath(path, outline)
+            for path, fill, _outline_color in paths:
+                fill_color = QColor(fill) if fill else QColor("#F7FAFC")
+                if not fill_color.isValid():
+                    fill_color = QColor("#F7FAFC")
+                painter.fillPath(path, fill_color)
+        finally:
+            painter.end()
+        return pix, bounds.topLeft()
 
     def _paint_placeholder(self, painter: QPainter, rect: QRectF) -> None:
         # 视频画布固定黑底，占位文案不跟随主题翻成深色，否则白昼模式下看不清
@@ -351,6 +896,107 @@ class SubtitleOverlay(QWidget):
         )
 
 
+class LoadingOverlay(QWidget):
+    """播放器加载界面：不透明灰色画面，中央一圈明暗渐变的点在旋转。
+
+    覆盖在视频 / 超分输出与字幕层之上、悬浮控件之下；吃不到鼠标事件。
+    只在加载时显示并转动，停止后隐藏且定时器停掉，不空转占用 CPU。
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("playerLoadingOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._active = False
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(LOADING_FRAME_MS)
+        self._timer.timeout.connect(self._on_tick)
+        self.hide()
+
+    # ---- 状态 / 动画 ----
+    def is_loading(self) -> bool:
+        return bool(self._active)
+
+    @property
+    def phase(self) -> float:
+        return float(self._phase)
+
+    @staticmethod
+    def dot_opacity(index: int, count: int, phase: float) -> float:
+        """第 index 个点的透明度：亮度头在当前 phase 处，逆时针拖出渐暗尾巴。"""
+        count = max(1, int(count))
+        delta = (float(phase) - float(index) / count) % 1.0
+        return 0.10 + 0.90 * ((1.0 - delta) ** 2.2)
+
+    def start(self) -> None:
+        if not self._active:
+            self._phase = 0.0
+        self._active = True
+        self.show()
+        if not self._timer.isActive():
+            self._timer.start()
+        self.update()
+
+    def stop(self) -> None:
+        self._active = False
+        self._timer.stop()
+        self.hide()
+
+    def advance(self, step_ms: float = LOADING_FRAME_MS) -> None:
+        """推进动画相位（正常由定时器驱动，测试可直接调用）。"""
+        step = max(0.0, float(step_ms))
+        self._phase = (self._phase + step / LOADING_SPIN_PERIOD_MS) % 1.0
+        self.update()
+
+    def _on_tick(self) -> None:
+        if self._active:
+            self.advance(LOADING_FRAME_MS)
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().showEvent(event)
+        if self._active and not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self._timer.stop()
+        super().hideEvent(event)
+
+    # ---- 绘制 ----
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        painter = QPainter(self)
+        try:
+            rect = QRectF(self.rect())
+            painter.fillRect(self.rect(), QColor(LOADING_BG))
+            if rect.width() <= 0 or rect.height() <= 0:
+                return
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            center = rect.center()
+            scale = max(0.72, min(1.35, min(rect.width(), rect.height()) / 240.0))
+            ring_r = LOADING_RING_RADIUS * scale
+            dot_r = LOADING_DOT_RADIUS * scale
+            painter.setPen(Qt.PenStyle.NoPen)
+            base = QColor(LOADING_DOT_COLOR)
+            for index in range(LOADING_DOT_COUNT):
+                angle = -math.pi / 2.0 + index * 2.0 * math.pi / LOADING_DOT_COUNT
+                color = QColor(base)
+                color.setAlphaF(self.dot_opacity(index, LOADING_DOT_COUNT, self._phase))
+                painter.setBrush(color)
+                painter.drawEllipse(
+                    QPointF(
+                        center.x() + math.cos(angle) * ring_r,
+                        center.y() + math.sin(angle) * ring_r,
+                    ),
+                    dot_r,
+                    dot_r,
+                )
+        finally:
+            painter.end()
+
+
 class VideoCanvas(QGraphicsView):
     """视频画布：黑底 + 视频画面（QGraphicsVideoItem 或超分输出层）+ 字幕覆盖层。"""
 
@@ -362,6 +1008,10 @@ class VideoCanvas(QGraphicsView):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("videoCanvas")
+        # 画布不抢键盘焦点：QGraphicsView 默认 StrongFocus，点击画面或页面首次显示时
+        # 会把焦点吸到画布上，并用方向键滚动场景，导致播放页的 ←/→/↑/↓ 快捷键失效。
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.viewport().setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.scene = QGraphicsScene(self)
         self.setScene(self.scene)
         self.video_item = None
@@ -398,6 +1048,10 @@ class VideoCanvas(QGraphicsView):
             self.sr_surface.lower()
         except Exception:  # noqa: BLE001 - 环境不支持 OpenGL 时不影响普通播放
             self.sr_surface = None
+        # 加载界面：盖住视频 / 超分输出与字幕层，悬浮控件由上层在 _raise_hud 中抬到它上面
+        self.loading_overlay = LoadingOverlay(self.viewport())
+        self.loading_overlay.setGeometry(self.viewport().rect())
+        self.loading_overlay.hide()
         self._sr_active = False
         self._has_video = False
         self._last_native_size = (0, 0)
@@ -409,6 +1063,10 @@ class VideoCanvas(QGraphicsView):
         self._click_timer.setSingleShot(True)
         self._click_timer.setInterval(CLICK_DELAY_MS)
         self._click_timer.timeout.connect(self._emit_click)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        # 即使被外部代码 / 平台重新授予焦点，也把按键交还给播放页，不让 QGraphicsView 吃掉方向键
+        event.ignore()
 
     # ---- 视频项尺寸 / 布局 ----
     def _on_native_size(self, size: QSizeF) -> None:
@@ -501,6 +1159,7 @@ class VideoCanvas(QGraphicsView):
     def _sync_overlay(self) -> None:
         viewport = self.viewport().rect()
         self.overlay.setGeometry(viewport)
+        self.loading_overlay.setGeometry(viewport)
         if self.sr_surface is not None:
             self.sr_surface.setGeometry(self._overlay_video_rect())
             if self._sr_active:
@@ -510,6 +1169,18 @@ class VideoCanvas(QGraphicsView):
             self.overlay.set_video_rect(QRectF(mapped.intersected(viewport)))
         else:
             self.overlay.set_video_rect(QRectF(viewport))
+
+    def show_loading(self) -> None:
+        """显示加载界面（灰色底 + 中央点状环形动效）。"""
+        self.loading_overlay.start()
+        self.loading_overlay.raise_()
+        self.overlay.raise_()
+
+    def hide_loading(self) -> None:
+        self.loading_overlay.stop()
+
+    def is_loading(self) -> bool:
+        return self.loading_overlay.is_loading()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().resizeEvent(event)
@@ -531,8 +1202,10 @@ class VideoCanvas(QGraphicsView):
             self.sr_surface.show()
             self.sr_surface.lower()
         self._fit()
+        self.show_loading()
 
     def show_placeholder(self) -> None:
+        self.hide_loading()
         self._has_video = False
         if self.video_item is not None:
             self.video_item.setVisible(False)
@@ -545,6 +1218,7 @@ class VideoCanvas(QGraphicsView):
 
     def refresh_theme(self) -> None:
         self.overlay.update()
+        self.loading_overlay.update()
 
     # ---- 鼠标：单击切播放 / 暂停，双击切全屏 ----
     def _emit_click(self) -> None:
@@ -574,6 +1248,7 @@ class PlayerSeekBar(QWidget):
     seek_requested = Signal(int)
     valueChanged = Signal(int)
     bookmark_hovered = Signal(object, float)
+    chapter_hovered = Signal(object, float)
 
     PADDING = 5.0
     TRACK_Y_OFFSET = 9.0  # 轨道中心距控件底部
@@ -594,6 +1269,12 @@ class PlayerSeekBar(QWidget):
         self._pressed = False
         self._bookmarks: list[dict] = []
         self._hover_bookmark: dict | None = None
+        self._chapters: list[dict] = []
+        self._hover_chapter: dict | None = None
+        self.seek_step_ms = player_mod.SEEK_SECONDS_DEFAULT * 1000
+
+    def set_seek_step_ms(self, milliseconds: int) -> None:
+        self.seek_step_ms = max(1000, int(milliseconds))
 
     # ---- 数据接口（兼容旧 QSlider 调用习惯）----
     def minimum(self) -> int:
@@ -696,6 +1377,67 @@ class PlayerSeekBar(QWidget):
         anchor = self.marker_x(position)
         self.bookmark_hovered.emit(mark, float(x if x is not None else (anchor or 0.0)))
 
+    # ---- 内置章节刻度 ----
+    def set_chapters(self, chapters: list[dict] | None) -> None:
+        self._chapters = [dict(item) for item in (chapters or [])]
+        if self._hover_chapter is not None:
+            old_key = self._chapter_key(self._hover_chapter)
+            if old_key not in {self._chapter_key(item) for item in self._chapters}:
+                self._hover_chapter = None
+                self.chapter_hovered.emit(None, 0.0)
+        self.update()
+
+    def chapters(self) -> list[dict]:
+        return [dict(item) for item in self._chapters]
+
+    @property
+    def hover_chapter(self) -> dict | None:
+        return self._hover_chapter
+
+    @staticmethod
+    def _chapter_key(mark: dict | None) -> tuple | None:
+        if mark is None:
+            return None
+        try:
+            position = int(float(mark.get("position_ms") or 0))
+        except (TypeError, ValueError):
+            position = 0
+        return (position, str(mark.get("title") or ""))
+
+    def chapter_at(self, x: float) -> dict | None:
+        """返回离 x 最近且在命中范围内的章节刻度。"""
+        if self._max <= self._min or not self._chapters:
+            return None
+        best: dict | None = None
+        best_dist = self.MARKER_HIT
+        for item in self._chapters:
+            try:
+                position = float(item.get("position_ms") or 0)
+            except (TypeError, ValueError):
+                continue
+            mx = self.marker_x(position)
+            if mx is None:
+                continue
+            dist = abs(float(x) - mx)
+            if dist <= self.MARKER_HIT and (best is None or dist < best_dist):
+                best = item
+                best_dist = dist
+        return best
+
+    def _set_hover_chapter(self, mark: dict | None, x: float | None = None) -> None:
+        if self._chapter_key(self._hover_chapter) == self._chapter_key(mark):
+            return
+        self._hover_chapter = mark
+        if mark is None:
+            self.chapter_hovered.emit(None, 0.0)
+            return
+        try:
+            position = float(mark.get("position_ms") or 0)
+        except (TypeError, ValueError):
+            position = 0.0
+        anchor = self.marker_x(position)
+        self.chapter_hovered.emit(mark, float(x if x is not None else (anchor or 0.0)))
+
     # ---- 几何 ----
     def _track_rect(self, thickness: float) -> QRectF:
         width = max(1.0, self.width() - 2 * self.PADDING)
@@ -754,13 +1496,17 @@ class PlayerSeekBar(QWidget):
         # 书签刻度（垂直细条，颜色取主标签色）
         if enabled and self._bookmarks:
             self._paint_bookmarks(painter, rect)
+        # 内置章节刻度（轨道下方的白色小圆点）
+        if enabled and self._chapters:
+            self._paint_chapters(painter, rect, thickness)
 
-        # 悬停 / 拖动：时间气泡 + 当前位置圆点（悬浮到书签刻度上时改由书签详情浮层展示）
+        # 悬停 / 拖动：时间气泡 + 当前位置圆点（悬浮到书签 / 章节刻度上时改由详情浮层展示）
         if (
             enabled
             and self._hover_x is not None
             and self._max > self._min
             and self._hover_bookmark is None
+            and self._hover_chapter is None
         ):
             self._paint_preview(painter, rect)
         if enabled and active:
@@ -804,6 +1550,30 @@ class PlayerSeekBar(QWidget):
                 QRectF(mx - width / 2.0, top, width, bottom - top), width / 2.0, width / 2.0
             )
 
+    def _paint_chapters(self, painter: QPainter, track: QRectF, thickness: float) -> None:
+        """在进度条轨道下方画内置章节刻度：白色小圆点，悬浮时放大加亮。"""
+        cy = track.center().y()
+        base = cy + max(thickness / 2.0, 1.5) + 1.4
+        hovered_key = self._chapter_key(self._hover_chapter)
+        for item in self._chapters:
+            try:
+                position = float(item.get("position_ms") or 0)
+            except (TypeError, ValueError):
+                continue
+            mx = self.marker_x(position)
+            if mx is None:
+                continue
+            hovered = hovered_key is not None and self._chapter_key(item) == hovered_key
+            width = 4.0 if hovered else 3.0
+            height = 5.2 if hovered else 4.0
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(
+                QColor(255, 255, 255, 255) if hovered else QColor(255, 255, 255, 225)
+            )
+            painter.drawRoundedRect(
+                QRectF(mx - width / 2.0, base, width, height), width / 2.0, width / 2.0
+            )
+
     def _paint_preview(self, painter: QPainter, track: QRectF) -> None:
         assert self._hover_x is not None
         text = self.preview_text()
@@ -815,13 +1585,15 @@ class PlayerSeekBar(QWidget):
         pill = QRectF(cx - pill_w / 2.0, 0.0, pill_w, pill_h)
         path = QPainterPath()
         path.addRoundedRect(pill, 5.0, 5.0)
-        painter.fillPath(path, QColor(10, 15, 21, 208))
-        painter.setPen(QPen(QColor(255, 255, 255, 44), 1.0))
+        # 气泡用深色不透明底 + 纯白文字，避免与浅色前景 / 背景融在一起
+        painter.fillPath(path, QColor(10, 15, 21, 236))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
         painter.drawPath(path)
 
         # 气泡下方小三角指向轨道
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(10, 15, 21, 208))
+        painter.setBrush(QColor(10, 15, 21, 236))
         tip_x = max(pill.left() + 8.0, min(pill.right() - 8.0, self._hover_x))
         triangle = QPolygonF(
             [
@@ -846,6 +1618,7 @@ class PlayerSeekBar(QWidget):
             self._pressed = True
             self._hover_x = self._clamp_x(event.position().x())
             self._set_hover_bookmark(None)
+            self._set_hover_chapter(None)
             self.setValue(self._value_at(self._hover_x))
             self.update()
             event.accept()
@@ -857,10 +1630,18 @@ class PlayerSeekBar(QWidget):
             self._hover_x = self._clamp_x(event.position().x())
             if self._pressed:
                 self._set_hover_bookmark(None)
+                self._set_hover_chapter(None)
                 self.setValue(self._value_at(self._hover_x))
             else:
                 mark = self.bookmark_at(self._hover_x)
-                self._set_hover_bookmark(mark, self._hover_x)
+                if mark is not None:
+                    self._set_hover_chapter(None)
+                    self._set_hover_bookmark(mark, self._hover_x)
+                else:
+                    self._set_hover_bookmark(None)
+                    self._set_hover_chapter(
+                        self.chapter_at(self._hover_x), self._hover_x
+                    )
             self.update()
             event.accept()
             return
@@ -870,6 +1651,7 @@ class PlayerSeekBar(QWidget):
         if self._pressed and event.button() == Qt.MouseButton.LeftButton:
             self._pressed = False
             self._hover_x = self._clamp_x(event.position().x())
+            self._set_hover_chapter(None)
             self.setValue(self._value_at(self._hover_x))
             self.update()
             self.seek_requested.emit(self._value)
@@ -881,11 +1663,15 @@ class PlayerSeekBar(QWidget):
         if not self._pressed:
             self._hover_x = None
             self._set_hover_bookmark(None)
+            self._set_hover_chapter(None)
             self.update()
         super().leaveEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        step = 5000
+        step = max(
+            1000,
+            int(getattr(self, "seek_step_ms", player_mod.SEEK_SECONDS_DEFAULT * 1000)),
+        )
         key = event.key()
         if key == Qt.Key.Key_Left:
             self.setValue(self._value - step)
@@ -1027,6 +1813,18 @@ def _player_icon(kind: str, color: QColor, size: int = 15) -> QIcon:
                     QPointF(8.0, 10.8),
                     QPointF(4.2, 13.6),
                     QPointF(4.2, 2.8),
+                ]
+            )
+        )
+    elif kind == "chapter":
+        # 小旗子：竖杆 + 三角旗面，和书签丝带图标区分开
+        painter.drawLine(QPointF(4.4, 2.8), QPointF(4.4, 13.4))
+        painter.drawPolyline(
+            QPolygonF(
+                [
+                    QPointF(4.4, 3.2),
+                    QPointF(12.2, 5.6),
+                    QPointF(4.4, 8.0),
                 ]
             )
         )
@@ -1431,6 +2229,8 @@ QLabel {
         layout.addWidget(self.note_label)
 
     def set_bookmark(self, bookmark: dict) -> None:
+        self.tags_label.setVisible(True)
+        self.note_label.setVisible(True)
         anime = html.escape(str(bookmark.get("anime") or "").strip())
         season = html.escape(str(bookmark.get("season") or "").strip())
         episode = html.escape(str(bookmark.get("episode") or "").strip())
@@ -1460,6 +2260,24 @@ QLabel {
             self.note_label.setText("备注：" + html.escape(note).replace("\n", "<br>"))
         else:
             self.note_label.setText("<span style='color: #7F93A7;'>备注：（无）</span>")
+        self.adjustSize()
+
+    def set_chapter(self, chapter: dict) -> None:
+        """内置章节刻度的悬停详情：只显示章节名与起点时间。"""
+        title = html.escape(str(chapter.get("title") or "未命名章节"))
+        clock = html.escape(
+            str(
+                chapter.get("clock_text")
+                or bookmarks_mod.format_clock(chapter.get("position_ms"))
+            )
+        )
+        self.meta_label.setText(
+            f"<span style='color: #FFFFFF; font-weight: 600;'>{title}</span>"
+            f" · <span style='font-family: Consolas, monospace; color: #FFFFFF; "
+            f"font-weight: 600;'>{clock}</span>"
+        )
+        self.tags_label.setVisible(False)
+        self.note_label.setVisible(False)
         self.adjustSize()
 
 
@@ -1513,11 +2331,13 @@ class PlayerView(QWidget):
         self._sub_status_text = ""
         self._sub_status_tone = "muted"
         self._play_state = "idle"
+        self._loading = False
         self._fullscreen_ui = False
         self._work_title = ""
         self._work_id = ""
         self._episodes: list[dict] = []
         self._episode_index = -1
+        self._chapters: list[mkv_mod.Chapter] = []
         self._pending_resume_ms = 0
         self._resume_applied = True
         self._closed = False
@@ -1556,8 +2376,17 @@ class PlayerView(QWidget):
         self._fg_prev_image: QImage | None = None
         self._fg_cur_image: QImage | None = None
         self._fg_pair_active = False
+        # 字幕动画时钟：以播放器上报的位置为基准，帧间用单调时钟插值，避免跟着 50ms 轮询卡顿
+        self._sub_clock_ms = 0
+        self._sub_clock_time = 0.0
+        self._sub_frame_animated = False
+        self._sub_anim_timer = QTimer(self)
+        self._sub_anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._sub_anim_timer.setInterval(SUB_ANIM_MS)
+        self._sub_anim_timer.timeout.connect(self._on_sub_anim_tick)
 
         self._build_ui()
+        self.seek_slider.set_seek_step_ms(self._seek_step_ms())
         self._apply_style()
         self._set_sub_status("同名字幕：未检测", "muted")
         # 快捷键 T：弹出「添加书签」窗口（焦点在播放页及其子控件时生效，弹窗输入时不抢占）
@@ -1582,6 +2411,11 @@ class PlayerView(QWidget):
         self._resume_timer.setSingleShot(True)
         self._resume_timer.setInterval(80)
         self._resume_timer.timeout.connect(self._apply_pending_resume)
+        # 兜底：极端情况下媒体后端没有给出可用的就绪信号，也不能一直停在加载画面
+        self._loading_guard = QTimer(self)
+        self._loading_guard.setSingleShot(True)
+        self._loading_guard.setInterval(LOADING_GUARD_MS)
+        self._loading_guard.timeout.connect(self._finish_loading)
         if self._available:
             self.player = QMediaPlayer(self)
             self.audio = QAudioOutput(self)
@@ -1612,6 +2446,7 @@ class PlayerView(QWidget):
         self._set_hud_visible(True, force=True)
         self._refresh_play_button()
         self._sync_episode_controls()
+        self._sync_chapter_controls()
         self._sync_subtitle_btn()
         self._update_title_label()
 
@@ -1698,10 +2533,10 @@ class PlayerView(QWidget):
         self._bottom_layout.setSpacing(0)
 
         self.seek_slider = PlayerSeekBar(self.bottom_hud)
-        self.seek_slider.setToolTip("点击或拖动跳转进度（悬停预览时间 / 书签刻度看详情）")
         self.seek_slider.valueChanged.connect(self._on_slider_value_changed)
         self.seek_slider.seek_requested.connect(self._seek_to)
         self.seek_slider.bookmark_hovered.connect(self._on_bookmark_hovered)
+        self.seek_slider.chapter_hovered.connect(self._on_chapter_hovered)
         self._bottom_layout.addWidget(self.seek_slider)
         # 进度条书签刻度的悬停详情浮层（在视频画布内，跟随书签刻度定位）
         self.bookmark_tip = BookmarkTooltip(viewport)
@@ -1765,6 +2600,16 @@ class PlayerView(QWidget):
         self.episode_btn.setToolTip("展开选集 / 跳转集数（N 下一集 · P 上一集）")
         self.episode_btn.clicked.connect(self._toggle_episode_panel)
 
+        self.chapter_btn = QPushButton("章节", self.bottom_hud)
+        self.chapter_btn.setObjectName("playerHudTextBtn")
+        self.chapter_btn.setFixedSize(62, 30)
+        self.chapter_btn.setIcon(_player_icon("chapter", QColor(HUD_TEXT), 13))
+        self.chapter_btn.setIconSize(QSize(13, 13))
+        self.chapter_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chapter_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chapter_btn.setToolTip("内置章节（打开带章节的 MKV 后可用）")
+        self.chapter_btn.clicked.connect(self._toggle_chapter_menu)
+
         self.subtitle_btn = QPushButton("字幕", self.bottom_hud)
         self.subtitle_btn.setObjectName("playerHudTextBtn")
         self.subtitle_btn.setFixedSize(54, 30)
@@ -1823,6 +2668,7 @@ class PlayerView(QWidget):
 
         row.addWidget(self.bookmark_btn, 0)
         row.addWidget(self.episode_btn, 0)
+        row.addWidget(self.chapter_btn, 0)
         row.addWidget(self.subtitle_btn, 0)
         row.addWidget(self.sr_btn, 0)
         row.addWidget(self.fg_btn, 0)
@@ -1861,6 +2707,10 @@ class PlayerView(QWidget):
         self.speed_menu = HudMenu(viewport, width=98)
         self.speed_menu.chosen.connect(self._on_speed_menu_chosen)
         self.speed_menu.hide()
+
+        self.chapter_menu = HudMenu(viewport, width=260)
+        self.chapter_menu.chosen.connect(self._on_chapter_menu_chosen)
+        self.chapter_menu.hide()
 
         self.sr_menu = HudMenu(viewport, width=118)
         self.sr_menu.chosen.connect(self._on_sr_menu_chosen)
@@ -2171,6 +3021,7 @@ QLabel#playerMenuHint {{
             self.sr_btn,
             self.bookmark_btn,
             self.episode_btn,
+            self.chapter_btn,
             self.mute_btn,
             self.volume_slider,
             self.fullscreen_btn,
@@ -2193,6 +3044,7 @@ QLabel#playerMenuHint {{
             )
         )
         self.episode_btn.setIcon(_player_icon("list", text, 14))
+        self.chapter_btn.setIcon(_player_icon("chapter", text, 13))
         self.bookmark_btn.setIcon(_player_icon("bookmark", text, 13))
 
     def _repolish(self, widget: QWidget) -> None:
@@ -2269,6 +3121,52 @@ QLabel#playerMenuHint {{
                 return label
         return f"{self._speed:g}x"
 
+    # ------------------------------------------------------------------ 加载界面
+
+    def is_loading(self) -> bool:
+        """当前是否正在显示加载界面。"""
+        return bool(self._loading)
+
+    def _begin_loading(self) -> None:
+        """显示灰色加载界面并开始点状环形动效（重复调用不会重置动画）。"""
+        if self._closed:
+            return
+        self._loading = True
+        self.video.show_loading()
+        self._raise_hud()
+        self._loading_guard.start()
+
+    def _finish_loading(self) -> None:
+        """收起加载界面，露出视频画面 / 超分输出，并恢复正常信息栏。"""
+        if not self._loading:
+            return
+        self._loading = False
+        self._loading_guard.stop()
+        self.video.hide_loading()
+        if self._video_path is not None and not self._closed:
+            self._update_info()
+
+    def _normal_media_buffered(self) -> bool:
+        if self.player is None or QMediaPlayer is None:
+            return False
+        try:
+            status = self.player.mediaStatus()
+        except Exception:  # noqa: BLE001 - 后端异常时靠媒体状态信号兜底
+            return False
+        return status in (
+            QMediaPlayer.MediaStatus.BufferedMedia,
+            QMediaPlayer.MediaStatus.EndOfMedia,
+        )
+
+    def _maybe_finish_normal_loading(self) -> None:
+        """普通输出（未开超分 / 补帧）在媒体缓冲就绪且已开始播放后收起加载界面。"""
+        if not self._loading or self._sr_active or self._closed:
+            return
+        if self._play_state != "playing":
+            return
+        if self._normal_media_buffered():
+            self._finish_loading()
+
     # ------------------------------------------------------------------ 播放状态
 
     def _refresh_play_button(self) -> None:
@@ -2289,6 +3187,7 @@ QLabel#playerMenuHint {{
             self._hud_timer.stop()
             if self._video_path is not None:
                 self._set_hud_visible(True)
+        self._sync_chapter_controls()
         self.playback_state_changed.emit(state)
 
     def _sync_center_play(self) -> None:
@@ -2351,15 +3250,18 @@ QLabel#playerMenuHint {{
             self._layout_hud()
 
     def _raise_hud(self) -> None:
-        # 层级：超分画面（最底）→ 字幕覆盖层 → HUD / 弹层（最顶）
+        # 层级：超分画面（最底）→ 加载界面 → 字幕覆盖层 → HUD / 弹层（最顶）
         if self.video.sr_surface is not None:
             self.video.sr_surface.lower()
+        if self.video.is_loading():
+            self.video.loading_overlay.raise_()
         self.video.overlay.raise_()
         for widget in (
             self.top_hud,
             self.bottom_hud,
             self.center_play_btn,
             self.episode_panel,
+            self.chapter_menu,
             self.sub_menu,
             self.speed_menu,
             self.sr_menu,
@@ -2416,6 +3318,8 @@ QLabel#playerMenuHint {{
         self._hide_bookmark_tip()
         if self.video.overlay.geometry() != viewport.rect():
             self.video.overlay.setGeometry(viewport.rect())
+        if self.video.loading_overlay.geometry() != viewport.rect():
+            self.video.loading_overlay.setGeometry(viewport.rect())
         top_h = TOP_HUD_H_FULL if self._fullscreen_ui else TOP_HUD_H
         bottom_h = BOTTOM_HUD_H_FULL if self._fullscreen_ui else BOTTOM_HUD_H
         self.top_hud.setGeometry(0, 0, width, top_h)
@@ -2460,6 +3364,8 @@ QLabel#playerMenuHint {{
             menu, anchor = self.sub_menu, self.subtitle_btn
         elif self._popup_kind == "speed":
             menu, anchor = self.speed_menu, self.speed_btn
+        elif self._popup_kind == "chapter":
+            menu, anchor = self.chapter_menu, self.chapter_btn
         else:
             menu, anchor = self.sr_menu, self.sr_btn
         menu.adjustSize()
@@ -2476,11 +3382,13 @@ QLabel#playerMenuHint {{
         had = bool(self._popup_kind)
         self._popup_kind = ""
         self.episode_panel.hide()
+        self.chapter_menu.hide()
         self.sub_menu.hide()
         self.speed_menu.hide()
         self.sr_menu.hide()
         self.fg_menu.hide()
         if had:
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
             self._restart_hud_timer()
 
     def _prepare_popup(self, kind: str) -> None:
@@ -2550,6 +3458,117 @@ QLabel#playerMenuHint {{
         if 0 <= index < len(SPEEDS):
             self.set_speed(SPEEDS[index][1])
         self._close_popups()
+
+    # ------------------------------------------------------------------ 内置章节
+
+    def _chapter_items(self) -> list[dict]:
+        items: list[dict] = []
+        for index, chapter in enumerate(self._chapters):
+            items.append(
+                {
+                    "position_ms": int(chapter.start_ms),
+                    "title": chapter.title or f"章节 {index + 1}",
+                    "clock_text": chapter.clock(),
+                    "level": int(chapter.level),
+                }
+            )
+        return items
+
+    def _sync_chapter_controls(self) -> None:
+        button = getattr(self, "chapter_btn", None)
+        if button is None:
+            return
+        count = len(self._chapters)
+        ready = self._play_state in ("playing", "paused", "stopped", "ended")
+        button.setEnabled(self._available and count > 0 and ready)
+        if count:
+            button.setToolTip(f"内置章节：共 {count} 章，点击展开章节菜单跳转")
+        elif self._video_path is not None:
+            button.setToolTip("当前视频没有内置章节")
+        else:
+            button.setToolTip("内置章节（打开带章节的 MKV 后可用）")
+
+    def _sync_chapters_ui(self) -> None:
+        self.seek_slider.set_chapters(self._chapter_items())
+        self._sync_chapter_controls()
+        if self._popup_kind == "chapter":
+            if self._chapters:
+                self._layout_popups()
+            else:
+                self._close_popups()
+
+    def _load_chapters(self, path: Path) -> None:
+        """读取当前视频的内置章节（仅 MKV / WebM），失败时按无章节处理。"""
+        chapters: list[mkv_mod.Chapter] = []
+        if path.suffix.lower() in (".mkv", ".webm"):
+            try:
+                chapters = mkv_mod.read_chapters(path)
+            except Exception:  # noqa: BLE001 - 章节读失败不能影响播放
+                chapters = []
+        self._chapters = chapters
+        self._sync_chapters_ui()
+        if chapters:
+            self.console.write(f"已读取内置章节：共 {len(chapters)} 章", "info")
+
+    def chapter_index_at(self, position_ms: int) -> int:
+        """当前播放位置所属章节的序号（章节按起点升序）；没有则返回 -1。"""
+        if not self._chapters:
+            return -1
+        pos = int(position_ms)
+        found = -1
+        for index, chapter in enumerate(self._chapters):
+            if chapter.start_ms <= pos:
+                found = index
+            else:
+                break
+        return found
+
+    def jump_to_chapter(self, index: int) -> bool:
+        """跳到第 index 个内置章节（从 0 开始，顺序与章节菜单一致）。"""
+        if not 0 <= index < len(self._chapters):
+            return False
+        if not self._available or self.player is None or self._video_path is None:
+            return False
+        if self._play_state in ("loading", "idle", "error"):
+            return False
+        chapter = self._chapters[index]
+        self._seek_to(chapter.start_ms)
+        name = chapter.title or f"章节 {index + 1}"
+        self.console.write(f"跳到章节：{chapter.clock()} {name}", "info")
+        self._on_user_activity()
+        return True
+
+    def _toggle_chapter_menu(self) -> None:
+        if self._popup_kind == "chapter":
+            self._close_popups()
+            return
+        if not self._chapters or not self._available or self.player is None:
+            return
+        self._close_popups()
+        self._popup_kind = "chapter"
+        self._prepare_popup("chapter")
+        items = self._chapter_items()
+        labels = [
+            f"{item['clock_text']}  {'  ' * int(item['level'])}{item['title']}"
+            for item in items
+        ]
+        current = self.chapter_index_at(self.current_position_ms())
+        self.chapter_menu.set_items(labels, current)
+        self.chapter_menu.show()
+        self._layout_hud()
+        self.chapter_menu.raise_()
+
+    def _on_chapter_menu_chosen(self, index: int) -> None:
+        self._close_popups()
+        self.jump_to_chapter(index)
+
+    def _on_chapter_hovered(self, chapter, x_local: float) -> None:
+        """悬浮到进度条章节刻度上：显示章节名与起点时间。"""
+        if chapter is None or not self._hud_visible:
+            self._hide_bookmark_tip()
+            return
+        self.bookmark_tip.set_chapter(chapter)
+        self._place_bookmark_tip(float(x_local))
 
     # ------------------------------------------------------------------ 超分辨率
 
@@ -2642,6 +3661,7 @@ QLabel#playerMenuHint {{
         self._sync_sr_btn()
         self._sync_fg_btn()
         self._update_info()
+        self._maybe_finish_normal_loading()
         return self._sr_active
 
     def set_super_resolution(self, mode, *, persist: bool = True) -> None:
@@ -2690,6 +3710,7 @@ QLabel#playerMenuHint {{
             ),
             persist=False,
         )
+        self.seek_slider.set_seek_step_ms(self._seek_step_ms())
 
     def _on_sr_notice(self, message: str) -> None:
         self.console.write(message, "warn")
@@ -2853,25 +3874,27 @@ QLabel#playerMenuHint {{
         surface = self.video.sr_surface
         if not self._fg_active:
             surface.set_frame(image)
-            return
-        result = self._fg_pacer.push_frame(pts if pts >= 0 else None)
-        prev = self._fg_cur_image
-        self._fg_cur_image = image
-        if result.reset:
-            self._fg_prev_image = None
-            self._fg_pair_active = False
-            surface.clear_pair()
-            surface.set_frame(image)
-            return
-        if result.paired and not result.passthrough and prev is not None:
-            self._fg_prev_image = prev
-            self._fg_pair_active = True
-            surface.set_pair(prev, image, self._fg_pacer.phase())
         else:
-            self._fg_prev_image = None
-            self._fg_pair_active = False
-            surface.clear_pair()
-            surface.set_frame(image)
+            result = self._fg_pacer.push_frame(pts if pts >= 0 else None)
+            prev = self._fg_cur_image
+            self._fg_cur_image = image
+            if result.reset:
+                self._fg_prev_image = None
+                self._fg_pair_active = False
+                surface.clear_pair()
+                surface.set_frame(image)
+            elif result.paired and not result.passthrough and prev is not None:
+                self._fg_prev_image = prev
+                self._fg_pair_active = True
+                surface.set_pair(prev, image, self._fg_pacer.phase())
+            else:
+                self._fg_prev_image = None
+                self._fg_pair_active = False
+                surface.clear_pair()
+                surface.set_frame(image)
+        # 开启超分 / 补帧时，起播阶段要等首帧真正送到输出层后才收起加载界面
+        if self._loading:
+            self._finish_loading()
 
     def _on_video_clicked(self) -> None:
         if self._popup_open():
@@ -2912,6 +3935,8 @@ QLabel#playerMenuHint {{
         self._layout_video()
         self._layout_hud()
         self._on_user_activity()
+        # 播放标签页显示 / 切回时主动拿焦点，方向键、空格、M / F 等快捷键立即生效
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     # ------------------------------------------------------------------ 选集 / 集数跳转
 
@@ -3136,6 +4161,7 @@ QLabel#playerMenuHint {{
         # 先切 loading：随后 player.stop() 触发的 StoppedState 不会当成用户停止
         # （否则快照会把刚发出的旧进度用 0 覆盖）
         self._set_play_state("loading")
+        self._begin_loading()
         self._tick.stop()
         self._hud_timer.stop()
         self._resume_timer.stop()
@@ -3149,6 +4175,8 @@ QLabel#playerMenuHint {{
         self._video_path = path
         self._last_dir = str(path.parent)
         self._duration_ms = 0
+        self._chapters = []
+        self._sync_chapters_ui()
         self._track = None
         self._sub_choice = 0
         self._sub_paths = []
@@ -3167,10 +4195,14 @@ QLabel#playerMenuHint {{
         self._set_hud_visible(True, force=True)
         self.info_label.setText(f"{path.name} · 正在加载…")
         self.video.prepare_video()
+        self._stop_sub_anim()
         self.video.overlay.set_text("")
         self.video.overlay.set_image(None)
+        self._raise_hud()
         self._set_sub_status("正在检测字幕…", "muted")
         self._sync_subtitle_btn()
+        # 内置章节（MKV / WebM Chapters）：通常在文件头附近，几百字节就能读完
+        self._load_chapters(path)
 
         pending = 0
         if 0 <= self._episode_index < len(self._episodes):
@@ -3315,6 +4347,10 @@ QLabel#playerMenuHint {{
         if self._video_path is None:
             self.info_label.setText("尚未打开视频")
             return
+        if self._loading:
+            self.info_label.setText(f"{self._video_path.name} · 正在加载…")
+            self.info_label.setToolTip(str(self._video_path))
+            return
         bits: list[str] = []
         label = self._current_episode_label()
         if label and label != "当前视频":
@@ -3420,6 +4456,7 @@ QLabel#playerMenuHint {{
             self._apply_embedded(usable[0], auto=True)
         elif not self._sub_user_choice and self._sub_choice == 0:
             self._track = None
+            self._stop_sub_anim()
             self.video.overlay.set_text("")
             if errors:
                 self._set_sub_status(
@@ -3446,6 +4483,7 @@ QLabel#playerMenuHint {{
         if choice <= 0:
             self._sub_auto = False
             self._track = None
+            self._stop_sub_anim()
             self.video.overlay.set_text("")
             self.video.overlay.set_image(None)
             self._set_sub_status("字幕已关闭", "muted")
@@ -3483,6 +4521,7 @@ QLabel#playerMenuHint {{
         self._sub_auto = False
         self._cached_image_cue = None
         self._cached_image = None
+        self._stop_sub_anim()
         self.video.overlay.set_text("")
         self.video.overlay.set_image(None)
         self._set_sub_status(f"正在加载字幕：{path.name}…", "muted")
@@ -3524,6 +4563,7 @@ QLabel#playerMenuHint {{
             self._set_sub_status(f"字幕解析失败：{label}", "warn")
             if notify:
                 self.console.write(f"字幕解析失败：{label}：{track.error}", "warn")
+            self._stop_sub_anim()
             self.video.overlay.set_text("")
             self.video.overlay.set_image(None)
             self._sync_subtitle_btn()
@@ -3543,12 +4583,65 @@ QLabel#playerMenuHint {{
         self._sync_subtitle_btn()
         self._update_subtitle(self.player.position() if self.player else 0)
 
-    def _update_subtitle(self, position_ms: int) -> None:
+    def _stop_sub_anim(self) -> None:
+        self._sub_frame_animated = False
+        timer = getattr(self, "_sub_anim_timer", None)
+        if timer is not None:
+            timer.stop()
+
+    def _sync_sub_anim_timer(self) -> None:
+        timer = getattr(self, "_sub_anim_timer", None)
+        if timer is None:
+            return
+        active = (
+            not self._closed
+            and self._sub_frame_animated
+            and self._track is not None
+            and self._play_state == "playing"
+        )
+        if active:
+            if not timer.isActive():
+                # 从暂停恢复时重置插值起点，否则暂停时长会被当成已播放进度
+                self._sub_clock_time = time.monotonic()
+                timer.start()
+        elif timer.isActive():
+            timer.stop()
+
+    def _on_sub_anim_tick(self) -> None:
+        if (
+            self._closed
+            or self._track is None
+            or self._play_state != "playing"
+            or not self._sub_frame_animated
+        ):
+            self._sub_anim_timer.stop()
+            return
+        rate = self._speed if self._speed > 0 else 1.0
+        if self.player is not None:
+            try:
+                current = float(self.player.playbackRate())
+                if current > 0:
+                    rate = current
+            except Exception:  # noqa: BLE001 - 后端异常时退回设定倍速
+                pass
+        elapsed = max(0.0, (time.monotonic() - self._sub_clock_time) * 1000.0 * rate)
+        pos = int(self._sub_clock_ms + elapsed)
+        if self._duration_ms and self._duration_ms > 0:
+            pos = min(pos, int(self._duration_ms))
+        self._update_subtitle(max(0, pos), sync_clock=False)
+
+    def _update_subtitle(self, position_ms: int, *, sync_clock: bool = True) -> None:
         track = self._track
         if track is None:
+            self._stop_sub_anim()
             self.video.overlay.set_text("")
             return
+        if sync_clock:
+            self._sub_clock_ms = max(0, int(position_ms))
+            self._sub_clock_time = time.monotonic()
         if track.has_images:
+            self._sub_frame_animated = False
+            self._sync_sub_anim_timer()
             cue = track.image_at(position_ms)
             if cue is None:
                 self.video.overlay.set_image(None)
@@ -3583,8 +4676,10 @@ QLabel#playerMenuHint {{
                 self.video.overlay.set_text("")
             return
         self.video.overlay.set_image(None)
-        text = track.text_at(position_ms)
-        self.video.overlay.set_text(text)
+        frame = track.frame_at(position_ms)
+        self.video.overlay.set_frame(frame)
+        self._sub_frame_animated = bool(frame.animated)
+        self._sync_sub_anim_timer()
 
     # ------------------------------------------------------------------ 播放控制
 
@@ -3603,6 +4698,7 @@ QLabel#playerMenuHint {{
     def stop(self) -> None:
         if not self._available or self.player is None:
             return
+        self._finish_loading()
         self._tick.stop()
         self._resume_timer.stop()
         self._pending_resume_ms = 0
@@ -3639,6 +4735,14 @@ QLabel#playerMenuHint {{
             self.progress_changed.emit(
                 str(self._video_path), target, max(0, int(self._duration_ms))
             )
+
+    def _seek_step_ms(self) -> int:
+        seconds = player_mod.SEEK_SECONDS_DEFAULT
+        if self.cfg is not None:
+            seconds = player_mod.normalize_seek_seconds(
+                getattr(self.cfg, "player_seek_seconds", seconds)
+            )
+        return int(seconds) * 1000
 
     def _nudge(self, delta_ms: int) -> None:
         if self.player is None or self._video_path is None:
@@ -3731,6 +4835,7 @@ QLabel#playerMenuHint {{
         self._sync_fullscreen_button()
         self._layout_video()
         self._layout_hud()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
         if active and self._video_path is not None:
             self._on_user_activity()
 
@@ -3846,6 +4951,10 @@ QLabel#playerMenuHint {{
             self._hide_bookmark_tip()
             return
         self.bookmark_tip.set_bookmark(bookmark)
+        self._place_bookmark_tip(float(x_local))
+
+    def _place_bookmark_tip(self, x_local: float) -> None:
+        """把进度条刻度详情浮层摆到刻度上方（放不下时改到下方）。"""
         viewport = self.video.viewport()
         tip = self.bookmark_tip
         tip.adjustSize()
@@ -3876,9 +4985,9 @@ QLabel#playerMenuHint {{
         if key == Qt.Key.Key_Space:
             self.play_pause()
         elif key == Qt.Key.Key_Left:
-            self._nudge(-5000)
+            self._nudge(-self._seek_step_ms())
         elif key == Qt.Key.Key_Right:
-            self._nudge(5000)
+            self._nudge(self._seek_step_ms())
         elif key == Qt.Key.Key_Up:
             self.volume_slider.setValue(self.volume_slider.value() + 5)
         elif key == Qt.Key.Key_Down:
@@ -3920,6 +5029,13 @@ QLabel#playerMenuHint {{
     def _on_position_changed(self, position_ms: int) -> None:
         if self._closed:
             return
+        if (
+            self._loading
+            and not self._sr_active
+            and self._video_path is not None
+            and int(position_ms) > 0
+        ):
+            self._finish_loading()
         if not self.seek_slider.isSliderDown():
             self._sync_position_ui(position_ms)
         self._update_subtitle(position_ms)
@@ -3987,6 +5103,7 @@ QLabel#playerMenuHint {{
                 self._reset_fg_pair()
             if not self._resume_applied and self._pending_resume_ms > 0:
                 self._resume_timer.start()
+            self._maybe_finish_normal_loading()
         elif state == QMediaPlayer.PlaybackState.PausedState:
             self._tick.stop()
             self._emit_current_progress()
@@ -3994,13 +5111,16 @@ QLabel#playerMenuHint {{
         else:
             self._tick.stop()
             if self._play_state not in ("loading", "error"):
+                self._finish_loading()
                 self._set_play_state("stopped")
         self._update_fg_timer()
+        self._sync_sub_anim_timer()
 
     def _on_media_status_changed(self, status) -> None:
         if self._closed:
             return
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._finish_loading()
             self._tick.stop()
             self._fg_timer.stop()
             self._resume_timer.stop()
@@ -4013,8 +5133,10 @@ QLabel#playerMenuHint {{
                     str(self._video_path), 0, max(0, int(self._duration_ms))
                 )
             self._set_play_state("ended")
+            self._stop_sub_anim()
             self.video.overlay.set_text("")
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self._finish_loading()
             self._tick.stop()
             self._set_play_state("error")
             self.info_label.setText("无法播放：文件损坏或编码不受支持")
@@ -4028,6 +5150,20 @@ QLabel#playerMenuHint {{
             QMediaPlayer.MediaStatus.BufferingMedia,
             QMediaPlayer.MediaStatus.BufferedMedia,
         ):
+            if status == QMediaPlayer.MediaStatus.BufferingMedia:
+                # 播放中慢盘读不过来也会进入缓冲：显示加载界面，等缓冲完成 / 新帧到来再收起
+                if (
+                    not self._loading
+                    and self._video_path is not None
+                    and self._play_state == "playing"
+                    and not self._closed
+                ):
+                    self._begin_loading()
+            elif (
+                status == QMediaPlayer.MediaStatus.BufferedMedia
+                and not self._sr_active
+            ):
+                self._finish_loading()
             if (
                 not self._resume_applied
                 and self._pending_resume_ms > 0
@@ -4040,7 +5176,9 @@ QLabel#playerMenuHint {{
     def _on_error(self, error, error_string: str = "") -> None:
         if error == QMediaPlayer.Error.NoError:
             return
+        self._finish_loading()
         self._tick.stop()
+        self._stop_sub_anim()
         self._set_play_state("error")
         message = error_string or str(error)
         self.info_label.setText(f"播放失败：{message}")
@@ -4053,6 +5191,9 @@ QLabel#playerMenuHint {{
         self._video_size = (width, height)
         self._layout_video()
         self._layout_hud()
+        if self._loading and not self._sr_active:
+            # 普通输出收到首帧原生尺寸，说明画面已经解码出来
+            self._finish_loading()
         self._update_info()
 
     # ------------------------------------------------------------------ 页面生命周期
@@ -4066,8 +5207,11 @@ QLabel#playerMenuHint {{
     def shutdown(self) -> None:
         self._tick.stop()
         self._fg_timer.stop()
+        self._stop_sub_anim()
         self._hud_timer.stop()
         self._resume_timer.stop()
+        self._finish_loading()
+        self._loading_guard.stop()
         self._emit_current_progress()
         self._reset_fg_pair()
         # 关闭后播放器 stop() 仍可能排队发 positionChanged(0) / stateChanged：

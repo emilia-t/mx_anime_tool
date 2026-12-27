@@ -1,12 +1,14 @@
-"""Matroska（MKV / WebM）容器解析：只读出轨道表，判断里面有没有内嵌字幕。
+"""Matroska（MKV / WebM）容器解析：读出轨道表与内置章节（Chapters）。
 
 **为什么不调用 ffprobe**：这个工具的内核是零依赖的，装不装 ffmpeg 都得能用。
 MKV 的文件结构是 EBML——每个元素都以「ID + 长度」开头，只要顺着这些头往下走
-就能拿到轨道表；真正的音视频数据都装在 Cluster 里，按长度直接 seek 跳过，
-所以 1 GB 的片子实际只读头部几百 KB，几百集的目录也是秒级。
+就能拿到轨道表 / 章节表；真正的音视频数据都装在 Cluster 里，按长度直接 seek
+跳过，所以 1 GB 的片子实际只读头部几百 KB，几百集的目录也是秒级。
 
-**只做一件事**：读出轨道（TrackEntry）的类型、编码、语言、名称和旗标。
-不解析时长、章节、附件——字幕检查用不上，少解析一点就少一处出错的地方。
+**只解析两样**：轨道（TrackEntry）的类型、编码、语言、名称和旗标，给字幕检查
+与播放器用；内置章节（Chapters → EditionEntry → ChapterAtom）的起点（纳秒）
+与标题，给进度条打点、章节菜单跳转用。不解析时长、附件，少解析一点就少一处
+出错的地方。
 """
 
 from __future__ import annotations
@@ -25,6 +27,24 @@ ID_SEGMENT = 0x18538067
 ID_TRACKS = 0x1654AE6B
 ID_TRACK_ENTRY = 0xAE
 ID_CLUSTER = 0x1F43B675
+ID_SEEK_HEAD = 0x114D9B74
+ID_SEEK = 0x4DBB
+ID_SEEK_ID = 0x53AB
+ID_SEEK_POSITION = 0x53AC
+ID_CHAPTERS = 0x1043A770
+ID_EDITION_ENTRY = 0x45B9
+ID_EDITION_FLAG_DEFAULT = 0x45DB
+ID_EDITION_FLAG_HIDDEN = 0x45BD
+ID_CHAPTER_ATOM = 0xB6
+ID_CHAPTER_UID = 0x73C4
+ID_CHAPTER_TIME_START = 0x91
+ID_CHAPTER_TIME_END = 0x92
+ID_CHAPTER_FLAG_HIDDEN = 0x98
+ID_CHAPTER_FLAG_ENABLED = 0x4598
+ID_CHAPTER_DISPLAY = 0x80
+ID_CHAP_STRING = 0x85
+ID_CHAP_LANGUAGE = 0x437C
+ID_CHAP_LANGUAGE_IETF = 0x437D
 
 # TrackEntry 里关心的字段
 ID_TRACK_NUMBER = 0xD7
@@ -50,6 +70,9 @@ _ENTRY_UINT_FIELDS = {
 }
 # CodecPrivate 上限：ASS 样式表 / 字体子集等偶尔有几 KB，给 2 MB 防损坏文件吃内存
 _MAX_CODEC_PRIVATE = 2 * 1024 * 1024
+# 章节区上限：正常影片几十个章节只有几 KB，4 MB 足够且防损坏文件报天文长度
+_MAX_CHAPTERS_BYTES = 4 * 1024 * 1024
+_MAX_CHAPTER_ATOMS = 2000
 
 TRACK_VIDEO = 1
 TRACK_AUDIO = 2
@@ -406,3 +429,248 @@ def read_info(path: str | Path) -> MkvInfo:
 def has_embedded_subtitle(path: str | Path) -> bool:
     """只有一个问题要回答时的快捷方式。"""
     return read_info(path).has_subtitle
+
+# ------------------------------------------------------------------ 内置章节
+
+
+@dataclass(frozen=True)
+class Chapter:
+    """一个内置章节：起点毫秒 + 标题 + 语言，可带嵌套层级。
+
+    Matroska 的 ``ChapterTimeStart`` 单位是纳秒（不是 TimecodeScale 的毫秒），
+    这里统一换成毫秒。``end_ms`` 只有文件里显式写了 ``ChapterTimeEnd`` 才有值，
+    否则交给调用方按下一章起点 / 视频总时长推算。
+    """
+
+    start_ms: int = 0
+    end_ms: int | None = None
+    title: str = ""
+    language: str = ""
+    uid: int = 0
+    level: int = 0
+
+    def clock(self) -> str:
+        """章节起点 → ``MM:SS`` / ``H:MM:SS``，与播放器时间显示一致。"""
+        total = max(0, int(self.start_ms)) // 1000
+        hours, rem = divmod(total, 3600)
+        minutes, seconds = divmod(rem, 60)
+        if hours:
+            return f"{hours}:{minutes:02d}:{seconds:02d}"
+        return f"{minutes:02d}:{seconds:02d}"
+
+
+def _child_elements(blob: bytes):
+    """把一段 EBML 载荷拆成直接子元素，产出 (ID, 内容字节)。"""
+    stream = io.BytesIO(blob)
+    total = len(blob)
+    while stream.tell() < total:
+        header = _read_header(stream)
+        if header is None:
+            break
+        element_id, size, content = header
+        if size is None or size < 0 or content + size > total:
+            break
+        stream.seek(content)
+        yield element_id, stream.read(size)
+        stream.seek(content + size)
+
+
+def _parse_chapter_display(raw: bytes) -> tuple[str, str]:
+    title = ""
+    language = ""
+    ietf = ""
+    for element_id, data in _child_elements(raw):
+        if element_id == ID_CHAP_STRING and not title:
+            title = _text(data)
+        elif element_id == ID_CHAP_LANGUAGE_IETF and not ietf:
+            ietf = _text(data)
+        elif element_id == ID_CHAP_LANGUAGE and not language:
+            language = _text(data)
+    return title, (ietf or language)
+
+
+def _choose_display(displays: list[tuple[str, str]]) -> tuple[str, str]:
+    """多个 ChapterDisplay 时优先中文标题，其次第一个非空标题。"""
+    for preferred in ("zh", "zho", "chi", "chs", "cht", "cmn", "yue"):
+        for title, language in displays:
+            code = language.split("-")[0].split("_")[0].lower()
+            if code == preferred and title:
+                return title, language
+    for title, language in displays:
+        if title:
+            return title, language
+    return "", (displays[0][1] if displays else "")
+
+
+def _parse_chapter_atom(raw: bytes, level: int, out: list[Chapter]) -> None:
+    if len(out) >= _MAX_CHAPTER_ATOMS:
+        return
+    uid = 0
+    start_ns: int | None = None
+    end_ns: int | None = None
+    hidden = False
+    enabled = True
+    displays: list[tuple[str, str]] = []
+    nested: list[bytes] = []
+    for element_id, data in _child_elements(raw):
+        if element_id == ID_CHAPTER_UID:
+            uid = _uint(data)
+        elif element_id == ID_CHAPTER_TIME_START:
+            start_ns = _uint(data)
+        elif element_id == ID_CHAPTER_TIME_END:
+            end_ns = _uint(data)
+        elif element_id == ID_CHAPTER_FLAG_HIDDEN:
+            hidden = bool(_uint(data))
+        elif element_id == ID_CHAPTER_FLAG_ENABLED:
+            enabled = bool(_uint(data))
+        elif element_id == ID_CHAPTER_DISPLAY:
+            displays.append(_parse_chapter_display(data))
+        elif element_id == ID_CHAPTER_ATOM:
+            nested.append(data)
+    # 隐藏章节（ChapterFlagHidden=1）与禁用章节不显示，整棵子树跳过
+    if hidden or not enabled or start_ns is None:
+        return
+    title, language = _choose_display(displays)
+    out.append(
+        Chapter(
+            start_ms=max(0, int(start_ns) // 1_000_000),
+            end_ms=(max(0, int(end_ns) // 1_000_000) if end_ns is not None else None),
+            title=title,
+            language=language,
+            uid=uid,
+            level=level,
+        )
+    )
+    for child in nested:
+        if len(out) >= _MAX_CHAPTER_ATOMS:
+            return
+        _parse_chapter_atom(child, level + 1, out)
+
+
+def _parse_edition(raw: bytes) -> dict[str, object]:
+    default = False
+    hidden = False
+    atoms: list[bytes] = []
+    for element_id, data in _child_elements(raw):
+        if element_id == ID_EDITION_FLAG_DEFAULT:
+            default = bool(_uint(data))
+        elif element_id == ID_EDITION_FLAG_HIDDEN:
+            hidden = bool(_uint(data))
+        elif element_id == ID_CHAPTER_ATOM:
+            atoms.append(data)
+    return {"default": default, "hidden": hidden, "atoms": atoms}
+
+
+def _parse_chapters_blob(raw: bytes) -> list[Chapter]:
+    editions = [
+        _parse_edition(data)
+        for element_id, data in _child_elements(raw)
+        if element_id == ID_EDITION_ENTRY
+    ]
+    if not editions:
+        return []
+    # 优先默认版本，其次第一个未隐藏版本；全部隐藏时退回第一个
+    visible = [edition for edition in editions if not edition["hidden"]]
+    chosen = next(
+        (edition for edition in visible if edition["default"]),
+        visible[0] if visible else editions[0],
+    )
+    out: list[Chapter] = []
+    for atom in chosen["atoms"]:  # type: ignore[union-attr]
+        if len(out) >= _MAX_CHAPTER_ATOMS:
+            break
+        _parse_chapter_atom(atom, 0, out)
+    out.sort(key=lambda chapter: chapter.start_ms)
+    return out
+
+
+def _seek_head_chapter_position(f, content: int, size: int) -> int | None:
+    """从 SeekHead 里找 Chapters 元素相对 Segment 数据起点的偏移。"""
+    if size <= 0 or size > _MAX_CHAPTERS_BYTES:
+        return None
+    f.seek(content)
+    raw = f.read(size)
+    for element_id, data in _child_elements(raw):
+        if element_id != ID_SEEK:
+            continue
+        target = 0
+        position: int | None = None
+        for seek_id, seek_data in _child_elements(data):
+            if seek_id == ID_SEEK_ID:
+                target = int.from_bytes(seek_data, "big") if seek_data else 0
+            elif seek_id == ID_SEEK_POSITION:
+                position = _uint(seek_data)
+        if target == ID_CHAPTERS and position is not None:
+            return position
+    return None
+
+
+def _read_chapters_at(f, offset: int, total: int) -> list[Chapter] | None:
+    f.seek(offset)
+    header = _read_header(f)
+    if header is None:
+        return None
+    element_id, size, content = header
+    if element_id != ID_CHAPTERS or size is None:
+        return None
+    if size < 0 or size > _MAX_CHAPTERS_BYTES or content + size > total:
+        return []
+    f.seek(content)
+    return _parse_chapters_blob(f.read(size))
+
+
+def _find_chapters(f, seg_start: int, seg_end: int, total: int) -> list[Chapter]:
+    pos = seg_start
+    while pos < seg_end:
+        f.seek(pos)
+        header = _read_header(f)
+        if header is None:
+            break
+        element_id, size, content = header
+        if element_id == ID_SEEK_HEAD and size is not None:
+            relative = _seek_head_chapter_position(f, content, size)
+            if relative is not None:
+                target = seg_start + relative
+                if seg_start <= target < seg_end:
+                    parsed = _read_chapters_at(f, target, total)
+                    if parsed is not None:
+                        return parsed
+        elif element_id == ID_CHAPTERS:
+            parsed = _read_chapters_at(f, pos, total)
+            return parsed or []
+        elif element_id == ID_SEGMENT:
+            pos = content
+            continue
+        if size is None:
+            # 遇到未知长度的 Cluster，往后无法按长度跳过；SeekHead 已找过也只能放弃
+            break
+        if size < 0:
+            break
+        pos = content + size
+    return []
+
+
+def read_chapters(path: str | Path) -> list[Chapter]:
+    """读一个 MKV / WebM 的内置章节；没有章节或读失败都返回空列表，不抛异常。"""
+    file_path = Path(path)
+    try:
+        with file_path.open("rb") as handle:
+            total = os.fstat(handle.fileno()).st_size
+            if handle.read(4) != b"\x1a\x45\xdf\xa3":
+                return []
+            handle.seek(0)
+            while handle.tell() < total:
+                header = _read_header(handle)
+                if header is None:
+                    return []
+                element_id, size, content = header
+                if element_id == ID_SEGMENT:
+                    seg_end = total if size is None else min(content + size, total)
+                    return _find_chapters(handle, content, seg_end, total)
+                if size is None:
+                    return []
+                handle.seek(content + size)
+    except OSError:
+        return []
+    return []
+

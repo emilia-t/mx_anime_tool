@@ -57,6 +57,7 @@ class RawSubtitleEvent:
     end_ms: int
     style: str = ""
     text: str = ""
+    effect: str = ""
 
 
 @dataclass
@@ -156,9 +157,11 @@ def _record_block(
         if len(parts) < 9:
             return
         style = parts[2].strip().lstrip("*")
+        effect = parts[7].strip()
         body = parts[8]
     else:
         style = ""
+        effect = ""
         body = payload.decode("utf-8", "replace").rstrip("\x00")
     if not body.strip():
         return
@@ -169,6 +172,7 @@ def _record_block(
             end_ms=max(0, int(end_ms)),
             style=style,
             text=body,
+            effect=effect,
         )
     )
 

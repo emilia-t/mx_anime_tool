@@ -296,6 +296,26 @@ class TestUiScale(TempAppData):
         self.assertEqual(loaded.player_frame_gen, "off")
         self.assertEqual(loaded.player_frame_gen_fps, 60)
 
+    def test_seek_seconds_default_normalize_and_roundtrip(self) -> None:
+        cfg = config_mod.Config()
+        self.assertEqual(cfg.player_seek_seconds, 10)
+        cfg.player_seek_seconds = 25
+        cfg.save()
+        data = json.loads(config_mod.config_path().read_text(encoding="utf-8"))
+        self.assertEqual(data["player_seek_seconds"], 25)
+        self.assertEqual(config_mod.Config.load().player_seek_seconds, 25)
+
+        # 旧配置缺字段 → 默认 10 秒；坏值 / 越界载入时收敛到 1~600
+        path = config_mod.config_path()
+        path.write_text('{"ui_scale": 125}', encoding="utf-8")
+        self.assertEqual(config_mod.Config.load().player_seek_seconds, 10)
+        path.write_text('{"player_seek_seconds": "abc"}', encoding="utf-8")
+        self.assertEqual(config_mod.Config.load().player_seek_seconds, 10)
+        path.write_text('{"player_seek_seconds": 0}', encoding="utf-8")
+        self.assertEqual(config_mod.Config.load().player_seek_seconds, 1)
+        path.write_text('{"player_seek_seconds": 9999}', encoding="utf-8")
+        self.assertEqual(config_mod.Config.load().player_seek_seconds, 600)
+
 
 if __name__ == "__main__":
     unittest.main()

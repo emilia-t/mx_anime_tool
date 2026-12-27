@@ -538,7 +538,7 @@ def _cmd_doctor(out: OutFn) -> int:
             (
                 "BT下载",
                 "比特彗星可用" if probe.ok else "比特彗星不可用",
-                probe.message if probe.message else "请在设置页填写 BitComet 程序目录",
+                probe.message if probe.message else "请在设置页填写比特彗星目录",
             )
         )
 

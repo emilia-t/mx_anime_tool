@@ -140,7 +140,7 @@ class TestSettingsView(unittest.TestCase):
                 "文件位置",
                 "动漫管理",
                 "播放器设置",
-                "动漫番剧下载 · BT 下载器",
+                "下载器设置",
             ],
         )
         # 字段标签统一走弱化的 fieldCaption 样式
@@ -158,6 +158,19 @@ class TestSettingsView(unittest.TestCase):
         ]
         self.assertFalse(any("实时补帧必然带来" in text for text in hints))
         self.assertFalse(any("高光钳制 → 超采样放大" in text for text in hints))
+
+    def test_player_seek_seconds_defaults_to_10_and_saves(self) -> None:
+        self.assertEqual(self.view.player_seek_seconds.value(), 10)
+        self.assertEqual(self.view.player_seek_seconds.suffix(), " 秒")
+        self.assertFalse(self.view.has_unsaved_changes())
+        self.view.player_seek_seconds.setValue(15)
+        self.assertTrue(self.view.has_unsaved_changes())
+        with patch.object(self.view.cfg, "save") as save:
+            self.view._save(auto=False)
+        save.assert_called_once()
+        self.assertEqual(self.view.cfg.player_seek_seconds, 15)
+        self.assertEqual(self.view.player_seek_seconds.value(), 15)
+        self.assertFalse(self.view.has_unsaved_changes())
 
     def test_ui_scale_tiers_are_five_steps(self) -> None:
         self.assertEqual(

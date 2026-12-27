@@ -528,7 +528,7 @@ class TestPlayerBookmarks(_Base):
     def test_shortcut_seek_volume_and_mute(self) -> None:
         with patch.object(self.view.player, "setPosition", lambda target: None):
             self._press_key(Qt.Key.Key_Left, "")
-            self.assertEqual(self.view.seek_slider.value(), 45_000)
+            self.assertEqual(self.view.seek_slider.value(), 40_000)
             self._press_key(Qt.Key.Key_Right, "")
             self.assertEqual(self.view.seek_slider.value(), 50_000)
         self.view.volume_slider.setValue(80)

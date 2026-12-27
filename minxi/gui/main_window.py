@@ -899,6 +899,7 @@ class MainWindow(QMainWindow):
         self.topbar.set_crumb("", "视频播放")
         self.run_panel.set_overview(view._tab_title or "视频播放")
         view.raise_()
+        view.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _on_player_tab_activated(self, player_id: str) -> None:
         if player_id in self._players:

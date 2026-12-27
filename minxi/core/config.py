@@ -111,6 +111,8 @@ class Config:
     player_save_history: bool = True
     # 观看历史最多保留条数（默认 100，可在播放器设置里调整；范围 1~9999 由 watch 模块收敛）
     player_history_limit: int = 100
+    # 单次快退 / 快进秒数（← / → 键，默认 10 秒，范围 1~600 由 player 模块收敛）
+    player_seek_seconds: int = 10
     # 播放器超分辨率：off / efficiency / quality（禁用 / 效率 / 画质，由 superres 模块规范化）
     player_super_resolution: str = "off"
     # 播放器实时补帧：off / blend / flow（禁用 / 混合 / 光流，由 framegen 模块规范化）
@@ -188,6 +190,7 @@ class Config:
         # 日志目录随配置一起生效，CLI 与界面都不必各自记着设置它
         from . import framegen
         from . import logfile
+        from . import player
         from . import superres
 
         logfile.set_dir(cfg.log_dir)
@@ -198,6 +201,7 @@ class Config:
         # 补帧模式与目标帧率同样收敛成 off / blend / flow 与 60 / 90 / 120
         cfg.player_frame_gen = framegen.normalize_mode(cfg.player_frame_gen)
         cfg.player_frame_gen_fps = framegen.normalize_fps(cfg.player_frame_gen_fps)
+        cfg.player_seek_seconds = player.normalize_seek_seconds(cfg.player_seek_seconds)
         return cfg
 
     def save(self) -> None:

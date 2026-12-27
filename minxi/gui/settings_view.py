@@ -34,6 +34,7 @@ from ..core import config as config_mod
 from ..core import framegen
 from ..core import library as library_mod
 from ..core import llm, logfile
+from ..core import player as player_mod
 from ..core import superres
 from ..core import watch as watch_mod
 from . import theme
@@ -509,6 +510,19 @@ class SettingsView(QWidget):
         )
         self.player_save_history.toggled.connect(self._sync_history_limit_enabled)
 
+        self.player_seek_seconds = NoWheelSpinBox(player_card)
+        self.player_seek_seconds.setRange(
+            player_mod.SEEK_SECONDS_MIN, player_mod.SEEK_SECONDS_MAX
+        )
+        self.player_seek_seconds.setValue(player_mod.SEEK_SECONDS_DEFAULT)
+        self.player_seek_seconds.setSuffix(" 秒")
+        self.player_seek_seconds.setFixedWidth(104)
+        self.player_seek_seconds.setToolTip(
+            "播放时按 ← / → 单次快退 / 快进的时长（秒）。\n"
+            f"默认 {player_mod.SEEK_SECONDS_DEFAULT} 秒，可填 "
+            f"{player_mod.SEEK_SECONDS_MIN}~{player_mod.SEEK_SECONDS_MAX}；保存后立即生效。"
+        )
+
         self.player_super_resolution = NoWheelComboBox(player_card)
         for mode_value, mode_text in superres.MODES:
             self.player_super_resolution.addItem(mode_text, mode_value)
@@ -554,12 +568,14 @@ class SettingsView(QWidget):
         player_grid.setContentsMargins(0, 0, 0, 0)
         player_grid.setHorizontalSpacing(14)
         player_grid.setVerticalSpacing(10)
-        player_grid.addWidget(_field_label("最大保存数量", player_card), 0, 0)
-        player_grid.addWidget(self.player_history_limit, 0, 1)
-        player_grid.addWidget(_field_label("超分辨率", player_card), 1, 0)
-        player_grid.addWidget(self.player_super_resolution, 1, 1)
-        player_grid.addWidget(_field_label("实时补帧", player_card), 2, 0)
-        player_grid.addLayout(fg_row, 2, 1)
+        player_grid.addWidget(_field_label("快退快进时长", player_card), 0, 0)
+        player_grid.addWidget(self.player_seek_seconds, 0, 1)
+        player_grid.addWidget(_field_label("最大播放记录", player_card), 1, 0)
+        player_grid.addWidget(self.player_history_limit, 1, 1)
+        player_grid.addWidget(_field_label("超分辨率", player_card), 2, 0)
+        player_grid.addWidget(self.player_super_resolution, 2, 1)
+        player_grid.addWidget(_field_label("实时补帧", player_card), 3, 0)
+        player_grid.addLayout(fg_row, 3, 1)
         player_grid.setColumnStretch(1, 1)
         player_box.addLayout(player_grid)
         player_box.addWidget(
@@ -570,7 +586,7 @@ class SettingsView(QWidget):
         # ---------------------------------------------------------- BT 下载器
         bt_card, bt_box = _settings_card(
             body,
-            "动漫番剧下载 · BT 下载器",
+            "下载器设置",
             "内置下载器无需外部程序；使用 BitComet 时需指定安装目录。",
         )
 
@@ -584,7 +600,7 @@ class SettingsView(QWidget):
             "例如 C:\\Program Files\\BitComet（含 BitComet.exe 的文件夹）"
         )
         self.bitcomet_edit.setClearButtonEnabled(True)
-        bitcomet_browse = _action_button(bt_card, "浏览…", "选择 BitComet 程序目录")
+        bitcomet_browse = _action_button(bt_card, "浏览…", "选择比特彗星目录")
         bitcomet_browse.clicked.connect(self._pick_bitcomet_dir)
         bitcomet_check = _action_button(bt_card, "检测", "检查这个目录里有没有 BitComet.exe")
         bitcomet_check.clicked.connect(self._check_bitcomet)
@@ -672,7 +688,7 @@ class SettingsView(QWidget):
         bt_grid.setVerticalSpacing(10)
         bt_grid.addWidget(_field_label("下载方式", bt_card), 0, 0)
         bt_grid.addWidget(self.engine_combo, 0, 1)
-        bt_grid.addWidget(_field_label("BitComet 程序目录", bt_card), 1, 0)
+        bt_grid.addWidget(_field_label("比特彗星目录", bt_card), 1, 0)
         bt_grid.addLayout(bitcomet_row, 1, 1)
         bt_grid.addWidget(_field_label("下载保存目录", bt_card), 2, 0)
         bt_grid.addLayout(anime_dir_row, 2, 1)
@@ -777,6 +793,10 @@ class SettingsView(QWidget):
             getattr(cfg, "player_history_limit", watch_mod.HISTORY_LIMIT)
         ):
             return True
+        if self.player_seek_seconds.value() != player_mod.normalize_seek_seconds(
+            getattr(cfg, "player_seek_seconds", player_mod.SEEK_SECONDS_DEFAULT)
+        ):
+            return True
         if superres.normalize_mode(self.player_super_resolution.currentData()) != (
             superres.normalize_mode(
                 getattr(cfg, "player_super_resolution", superres.DEFAULT_MODE)
@@ -830,6 +850,13 @@ class SettingsView(QWidget):
         self.player_history_limit.setValue(
             watch_mod.normalize_history_limit(
                 getattr(self.cfg, "player_history_limit", watch_mod.HISTORY_LIMIT)
+            )
+        )
+        self.player_seek_seconds.setValue(
+            player_mod.normalize_seek_seconds(
+                getattr(
+                    self.cfg, "player_seek_seconds", player_mod.SEEK_SECONDS_DEFAULT
+                )
             )
         )
         sr_mode = superres.normalize_mode(
@@ -925,7 +952,7 @@ class SettingsView(QWidget):
         self.ai_status.setText(text)
 
     def _sync_history_limit_enabled(self, checked: bool) -> None:
-        """不保存历史时，「最大保存数量」输入框置灰（数值仍保留，重新勾选即可恢复）。"""
+        """不保存历史时，「最大播放记录」输入框置灰（数值仍保留，重新勾选即可恢复）。"""
         self.player_history_limit.setEnabled(bool(checked))
 
     def _toggle_key(self, show: bool) -> None:
@@ -1189,7 +1216,7 @@ class SettingsView(QWidget):
         elif self.bitcomet_edit.text().strip():
             self._check_bitcomet()
         else:
-            self._set_bt_status("当前：比特彗星。请填写 BitComet 程序目录后点「检测」。", "warn")
+            self._set_bt_status("当前：比特彗星。请填写比特彗星目录后点「检测」。", "warn")
 
     # ------------------------------------------------------------------ 动作
 
@@ -1331,6 +1358,9 @@ class SettingsView(QWidget):
         self.cfg.player_history_limit = watch_mod.normalize_history_limit(
             self.player_history_limit.value()
         )
+        self.cfg.player_seek_seconds = player_mod.normalize_seek_seconds(
+            self.player_seek_seconds.value()
+        )
 
         self.cfg.player_super_resolution = superres.normalize_mode(
             self.player_super_resolution.currentData()
@@ -1407,7 +1437,7 @@ class SettingsView(QWidget):
         return True
 
     def _apply_watch_settings(self) -> None:
-        """把「保存历史播放记录 / 最大保存数量」应用到共享的观看记录实例。"""
+        """把「保存历史播放记录 / 最大播放记录」应用到共享的观看记录实例。"""
         if self._watch is None:
             return
         self._watch.configure(

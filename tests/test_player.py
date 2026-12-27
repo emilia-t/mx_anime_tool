@@ -123,6 +123,147 @@ Dialogue: 1,0:00:01.00,0:00:04.00,opcn-box,,0,0,0,,{\an5\pos(721,44)\p1\fscx34\f
         # 同一行逐字按 x 拼回整句，纵向按 y 排序（上行中文、下行日文），注音样式跳过
         self.assertEqual(track.text_at(2000), "小鹿乱\nドキド")
 
+    def test_ass_banner_effect_scrolls_at_top_not_bottom(self) -> None:
+        path = self._write(
+            "banner.ass",
+            r"""[Script Info]
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: STAFF,黑体,30,&H00FFFFFF,&HF0000000,&H00040404,&H00000000,-1,0,0,0,100,100,0,0,1,1,0,8,45,45,15,134
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:10.00,STAFF,,0,0,0,Banner;15;0;50,本片字幕由字幕组制作
+""",
+        )
+        track = player.load_track(path)
+        self.assertTrue(track.ok, track.error)
+        self.assertEqual((track.play_res_x, track.play_res_y), (1280, 720))
+        cue = track.cues[0]
+        self.assertIsNotNone(cue.banner)
+        assert cue.banner is not None
+        self.assertEqual(cue.banner.delay_ms, 15.0)
+        self.assertFalse(cue.banner.left_to_right)
+        self.assertEqual(cue.banner.fade_width, 50.0)
+        self.assertEqual(track.frame_at(500).layers, ())
+
+        frame = track.frame_at(2000)
+        self.assertTrue(frame.animated)
+        self.assertEqual(frame.plain_text, "")  # 不再混进底部普通字幕
+        self.assertEqual(len(frame.layers), 1)
+        layer = frame.layers[0]
+        self.assertEqual(layer.kind, "banner")
+        self.assertEqual(layer.text, "本片字幕由字幕组制作")
+        self.assertEqual(layer.elapsed_ms, 1000)
+        self.assertLess(layer.y, 100.0)  # 顶部
+        self.assertEqual(layer.style.size, 30.0)
+        self.assertEqual(layer.align, 7)
+        self.assertEqual(layer.banner_delay, 15.0)
+
+        left_to_right = self._write(
+            "banner-ltr.ass",
+            """[Script Info]
+PlayResX: 1280
+PlayResY: 720
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:10.00,Default,,0,0,0,Banner;20;1;0,从左到右
+""",
+        )
+        ltr = player.load_track(left_to_right)
+        self.assertTrue(ltr.ok, ltr.error)
+        self.assertTrue(ltr.cues[0].banner is not None and ltr.cues[0].banner.left_to_right)
+        self.assertEqual(ltr.cues[0].banner.delay_ms, 20.0)
+
+    def test_ass_move_fade_alpha_and_scale_animation(self) -> None:
+        path = self._write(
+            "motion.ass",
+            r"""[Script Info]
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: OPCN,方正大标宋_GBK,41,&H00FFFFFF,&H000000FF,&H00000000,&H00454545,0,0,0,0,100,100,0,0,1,0,4,3,20,20,20,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 1,0:00:01.00,0:00:02.00,OPCN,,0,0,0,,{\move(100,600,200,600)\fscx120\t(,\fscx100)\alpha&HC8&\fad(200,0)}在
+""",
+        )
+        track = player.load_track(path)
+        self.assertTrue(track.ok, track.error)
+        cue = track.cues[0]
+        self.assertEqual(cue.move, (100.0, 600.0, 200.0, 600.0, 0, 1000))
+        self.assertEqual((cue.fscx, cue.fscy), (120.0, 100.0))
+        self.assertEqual((cue.alpha, cue.fad_in_ms, cue.fad_out_ms), (200, 200, 0))
+        self.assertEqual(len(cue.transforms), 1)
+        self.assertEqual(track.frame_at(1000).layers[0].opacity, 0.0)
+
+        mid = track.frame_at(1500)
+        self.assertTrue(mid.animated)
+        layer = mid.layers[0]
+        self.assertAlmostEqual(layer.x, 150.0, places=3)
+        self.assertAlmostEqual(layer.y, 600.0, places=3)
+        self.assertAlmostEqual(layer.scale_x, 1.1, places=3)
+        self.assertAlmostEqual(layer.opacity, (1.0 - 200 / 255.0), places=3)
+        self.assertEqual(layer.align, 3)
+        self.assertEqual(layer.style.primary_color, "#FFFFFF")
+        self.assertEqual(track.frame_at(2000).layers, ())
+
+    def test_ass_unpositioned_fade_stays_bottom_center(self) -> None:
+        path = self._write(
+            "fade.ass",
+            r"""[Script Info]
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,黑体,39,&H00FFFFFF,&HF0000000,&H000000FF,&H00000000,-1,0,0,0,100,100,0,0,1,1.5,0,2,45,45,15,134
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\fad(200,200)}淡入淡出
+""",
+        )
+        track = player.load_track(path)
+        self.assertTrue(track.ok, track.error)
+        start = track.frame_at(1000)
+        self.assertTrue(start.animated)
+        layer = start.layers[0]
+        self.assertEqual((layer.x, layer.y, layer.align), (640.0, 705.0, 2))
+        self.assertAlmostEqual(layer.opacity, 0.0, places=3)
+        mid = track.frame_at(1500)
+        self.assertAlmostEqual(mid.layers[0].opacity, 1.0, places=3)
+
+    def test_ass_static_position_keeps_alignment_without_animation(self) -> None:
+        path = self._write(
+            "pos.ass",
+            r"""[Script Info]
+PlayResX: 1280
+PlayResY: 720
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,黑体,39,&H00FFFFFF,&HF0000000,&H000000FF,&H00000000,-1,0,0,0,100,100,0,0,1,1.5,0,2,45,45,15,134
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\an8\pos(640,20)}顶部说明
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,普通底部字幕
+""",
+        )
+        track = player.load_track(path)
+        self.assertTrue(track.ok, track.error)
+        frame = track.frame_at(2000)
+        self.assertFalse(frame.animated)
+        self.assertEqual(frame.plain_text, "普通底部字幕")
+        self.assertEqual(len(frame.layers), 1)
+        layer = frame.layers[0]
+        self.assertEqual((layer.kind, layer.text, layer.x, layer.y, layer.align), ("text", "顶部说明", 640.0, 20.0, 8))
+
     def test_ass_events_after_extradata_still_parsed(self) -> None:
         # 导出的 ASS 若把 [Aegisub Extradata] 放在 Format 与 Dialogue 之间，事件仍要能读
         path = self._write(
